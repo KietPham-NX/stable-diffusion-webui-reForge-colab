@@ -267,29 +267,55 @@ def ensure_aria2():
         _run("apt-get -y install -qq aria2", "Installing aria2")
 
 
-def download(url, dest_dir, filename=None, civitai_key="", hf_token=""):
-    """aria2c one file. Handles HF /blob/ links, HF tokens and Civitai keys."""
+def _resolve_url(url, civitai_key=""):
+    """Normalize a model URL: HF /blob/ links, Civitai model-page links and keys."""
+    if "modelVersionId=" in url and "/api/download/" not in url:
+        version = url.split("modelVersionId=")[-1].split("&")[0]
+        host = "/".join(url.split("/")[:3])
+        url = f"{host}/api/download/models/{version}"
     url = url.replace("/blob/", "/resolve/")
+    if "civitai" in url:
+        url = f"{url}{'&' if '?' in url else '?'}token={civitai_key}"
+    return url
+
+
+def _head_filename(url, hf_token=""):
+    """Ask the server which file this URL serves (Civitai content-disposition)."""
+    headers = {"Authorization": f"Bearer {hf_token}"} if "huggingface.co" in url and hf_token else {}
+    try:
+        request = urllib.request.Request(url, headers=headers, method="HEAD")
+        response = urllib.request.urlopen(request, timeout=30)
+        disposition = response.headers.get("Content-Disposition", "")
+        if "filename=" in disposition:
+            name = disposition.split("filename=")[-1].strip(' ";')
+            return unquote(name) or None
+    except Exception:
+        pass
+    return None
+
+
+def download(url, dest_dir, filename=None, civitai_key="", hf_token=""):
+    """aria2c one file. Handles HF /blob/ links, Civitai links, HF tokens and Civitai keys."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    url = _resolve_url(url, civitai_key)
+
     filename = filename or unquote(url.split("/")[-1].split("?")[0])
-    if filename.isdigit():
+    if not filename.endswith((".safetensors", ".ckpt", ".pt", ".pth", ".onnx", ".bin", ".sft", ".gguf")):
+        filename = _head_filename(url, hf_token) or filename
+    if filename.isdigit() or not Path(filename).suffix:
         filename = f"model_{filename}.safetensors"
     target = dest_dir / filename
     if target.exists():
         print(f"skip (exists): {filename}")
         return target
 
-    final_url = url
     headers = []
-    if "civitai.com" in url and civitai_key:
-        final_url = f"{url}{'&' if '?' in url else '?'}token={civitai_key}"
     if "huggingface.co" in url and hf_token:
         headers = [f"--header=Authorization: Bearer {hf_token}"]
-
     print(f"downloading: {filename}")
     _run(["aria2c", "--console-log-level=error", "-c", "-x", "16", "-s", "16", "-k", "1M",
-          final_url, *headers, "-d", str(dest_dir), "-o", filename],
+          url, *headers, "-d", str(dest_dir), "-o", filename],
          f"aria2c {filename}")
     return target
 
@@ -316,3 +342,42 @@ def link_dir(target, link):
             link.unlink()
     link.symlink_to(target, target_is_directory=True)
     print(f"linked: {link} -> {target}")
+
+
+def category_dir(webui, drive_base, rel, to_drive):
+    """Category destination: Drive or local, created, and visible to the UI.
+
+    With to_drive the local webui path is symlinked to the Drive folder, so the
+    files live on Drive but the UI still finds them.
+    """
+    local = Path(webui) / rel
+    if not to_drive:
+        local.mkdir(parents=True, exist_ok=True)
+        return local
+    drive = Path(drive_base) / rel
+    drive.mkdir(parents=True, exist_ok=True)
+    if not local.exists():
+        local.parent.mkdir(parents=True, exist_ok=True)
+    link_dir(drive, local)
+    return local
+
+
+def register_magics(civitai_key="", hf_token=""):
+    """Register the %download line magic (segsmaker-style: %cd $DIR, then %download URL)."""
+    from IPython import get_ipython
+
+    ip = get_ipython()
+    if ip is None:
+        raise RuntimeError("register_magics must run inside IPython/Colab")
+
+    def download_magic(line):
+        url = line.split(" #")[0].strip()
+        if not url or url.startswith("#"):
+            return
+        try:
+            download(url, os.getcwd(), civitai_key=civitai_key, hf_token=hf_token)
+        except RuntimeError as err:
+            print(f"FAILED: {url} ({err})")
+
+    ip.register_magic_function(download_magic, magic_kind="line", magic_name="download")
+    print("%download registered: %cd into a model folder, then %download <url>")
