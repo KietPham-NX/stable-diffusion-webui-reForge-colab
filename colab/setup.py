@@ -1,10 +1,11 @@
 """Colab environment builder for stable-diffusion-webui-reForge.
 
 Run from a notebook cell (``%run`` this file or import it), then call
-``build_engine()``. It creates an isolated venv at /content/venv and installs
-the engine reForge pins (torch 2.15.x + xformers when the index has it) plus
-the repo's pinned libraries (gradio 6.33.0 among them) there, instead of
-fighting Colab's preinstalled torch.
+``build_engine()``. It runs on Colab's system Python (no venv): the
+preinstalled torch/CUDA is kept when it can see the GPU, and only the missing
+or mismatched packages from requirements_versions.txt are synced, under
+colab/constraints.txt plus a pin on the installed torch. A fingerprint of
+(python, torch, cuda, repo_head) skips the sync on unchanged reruns.
 
 Model families this build targets: MOSS (MOSSImage), ANIMA, MiniMax H3
 (MiniMaxH3Image / PAN2) and SDXL. Their standalone text encoders go to
@@ -19,6 +20,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,29 +41,32 @@ LEGACY_TORCHVISION = "0.29.1"
 PYTORCH_INDEX = "https://download.pytorch.org/whl/{tag}"
 
 DEFAULT_WEBUI = "/content/stable-diffusion-webui-reForge"
-DEFAULT_VENV = "/content/venv"
+ENV_MARKER = "/tmp/reforge_system_env.json"
+RUNTIME_CONSTRAINTS = "/tmp/reforge_constraints.txt"
+DEFAULT_LAUNCH_ARGS = "--share --enable-insecure-extension-access"
+LOW_VRAM_SETTINGS = {
+    "dynamic_vram": "Enabled",
+    "vram_headroom": 1.0,
+    "sd_text_encoder_device": "CPU",
+    "sd_vae_dtype": "Automatic",
+    "sd_unet_device": "Default",
+}
 
 
 # ---------------------------------------------------------------- helpers
 def _run(cmd, step, cwd=None, env=None):
-    """Run a command, capture its output, and fail loudly WITH the output tail."""
-    print(f"\n=== {step} ===")
-    if isinstance(cmd, str):
-        result = subprocess.run(cmd, shell=True, cwd=cwd, env=env, capture_output=True, text=True)
-    else:
-        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-    out = ((result.stdout or "") + (result.stderr or "")).strip()
-    if out:
-        tail = out.splitlines()[-15:]
-        print("\n".join(tail))
-    if result.returncode != 0:
-        raise RuntimeError(f"{step} failed (exit {result.returncode})\n{out[-2000:]}")
-    return result
-
-
-def _venv_python(venv):
-    venv = Path(venv)
-    return venv / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+    """Run a command streaming its output live; fail loudly WITH the output tail."""
+    print(f"\n=== {step} ===", flush=True)
+    proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1)
+    tail = []
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        tail = (tail + [line])[-40:]
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"{step} failed (exit {proc.returncode})\n{''.join(tail)[-2000:]}")
+    return proc
 
 
 def _nvidia_smi(query):
@@ -154,104 +159,174 @@ def pick_engine():
     }
 
 
-def create_venv(venv=DEFAULT_VENV, webui=DEFAULT_WEBUI):
-    """Create the isolated venv (no system site packages: Colab's torch can't leak in).
-
-    A venv left behind by a failed run is health-checked and rebuilt."""
-    venv = Path(venv)
-    python = _venv_python(venv)
-    if python.exists():
-        check = subprocess.run([str(python), "-m", "pip", "--version"], capture_output=True, text=True)
-        if check.returncode == 0:
-            print(f"venv exists: {venv}")
-            return python
-        print(f"venv at {venv} is broken ({check.stderr.strip()[:120]}), rebuilding")
-        shutil.rmtree(venv)
-    _run([sys.executable, "-m", "venv", str(venv)], f"Creating venv at {venv}")
-    # Always keep pip fresh enough for the pinned wheels.
-    _run([str(python), "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools>=77.0.3,<81"],
-         "Upgrading pip/setuptools in venv")
-    return python
-
-
-def install_engine(python, engine, webui=DEFAULT_WEBUI, reinstall=False):
-    """Install the chosen engine, then the repo's pinned libraries, into the venv."""
-    python = str(python)
-    webui = Path(webui)
-    reqs = webui / "requirements_versions.txt"
-    marker = Path(python).parent.parent / "engine.json"
-
-    if marker.exists() and not reinstall:
-        print(f"Engine already installed ({marker.read_text().strip()}), skipping. Set reinstall=True to redo.")
-        return json.loads(marker.read_text())
-
-    env = os.environ.copy()
-    env.update({k: v for k, v in engine.items() if v and (k.startswith("TORCH") or k.startswith("XFORMERS"))})
-
-    _run([python, "-m"] + engine["TORCH_COMMAND"].split(), "Installing pinned torch engine", env=env)
-    _run([python, "-m", "pip", "install", "-r", str(reqs)], "Installing reForge pinned libraries (gradio 6.33.0 etc.)", env=env)
-    if engine.get("XFORMERS_PACKAGE"):
-        try:
-            _run([python, "-m", "pip", "install"] + engine["XFORMERS_PACKAGE"].split(), "Installing xformers", env=env)
-        except RuntimeError:
-            print("xformers install failed: falling back to SDP attention at launch")
-            engine["XFORMERS_PACKAGE"] = None
-
-    marker.write_text(json.dumps(engine, indent=2))
-    return engine
-
-
-def verify(python):
-    """Print what the venv actually runs. The versions that matter are here."""
+def probe(python=sys.executable):
+    """What the system Python runs now: python/torch/cuda versions, GPU and xformers."""
     code = (
-        "import torch, torchvision, gradio, json;"
-        "info = {'torch': torch.__version__, 'torchvision': torchvision.__version__,"
-        " 'gradio': gradio.__version__, 'cuda': torch.version.cuda,"
-        " 'cuda_available': torch.cuda.is_available(),"
-        " 'gpu': torch.cuda.get_device_name(0) if torch.cuda.is_available() else None};"
-        "import importlib.metadata as m;"
-        "info['xformers'] = (m.version('xformers') if __import__('importlib.util').util.find_spec('xformers') else None);"
-        "print('VERIFY ' + json.dumps(info))"
+        "import json, platform, importlib.util as u, importlib.metadata as m\n"
+        "info = {'python': platform.python_version(), 'torch': None, 'torchvision': None,"
+        " 'cuda': None, 'cuda_available': False, 'gpu': None,"
+        " 'xformers': m.version('xformers') if u.find_spec('xformers') else None,"
+        " 'gradio': m.version('gradio') if u.find_spec('gradio') else None}\n"
+        "try:\n"
+        "    import torch\n"
+        "    info.update(torch=torch.__version__, cuda=torch.version.cuda,"
+        " cuda_available=torch.cuda.is_available())\n"
+        "    info['gpu'] = torch.cuda.get_device_name(0) if info['cuda_available'] else None\n"
+        "    info['torchvision'] = m.version('torchvision') if u.find_spec('torchvision') else None\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print('PROBE ' + json.dumps(info))\n"
     )
     out = subprocess.check_output([str(python), "-c", code], text=True)
-    line = [l for l in out.splitlines() if l.startswith("VERIFY ")][0]
-    info = json.loads(line[len("VERIFY "):])
-    print("\n--- venv engine ---")
-    for key, value in info.items():
-        print(f"  {key}: {value}")
-    if not info["cuda_available"]:
-        print("WARNING: torch cannot see a GPU. Pick a GPU runtime before launching.")
-    if info["gradio"] != "6.33.0":
-        print(f"WARNING: gradio {info['gradio']} != reForge's pinned 6.33.0")
-    return info
+    line = [l for l in out.splitlines() if l.startswith("PROBE ")][-1]
+    return json.loads(line[len("PROBE "):])
 
 
-def build_engine(webui=DEFAULT_WEBUI, venv=DEFAULT_VENV, reinstall=False):
-    """One call the notebook makes: venv + engine + verification."""
-    engine = pick_engine()
-    python = create_venv(venv=venv, webui=webui)
-    engine = install_engine(python, engine, webui=webui, reinstall=reinstall)
-    engine["python"] = str(python)
-    engine["verify"] = verify(python)
-    return engine
+def repo_head(webui):
+    try:
+        return subprocess.check_output(["git", "-C", str(webui), "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        return ""
 
 
-def launch_env(engine):
-    """Environment for the launch cell: engine pins plus reForge's own knobs."""
+def fingerprint(info, head):
+    return {"python": info["python"], "torch": info["torch"], "cuda": info["cuda"], "repo_head": head}
+
+
+def needs_sync(fp, marker=None):
+    """True unless the marker holds this exact fingerprint."""
+    try:
+        return json.loads(Path(marker or ENV_MARKER).read_text()) != fp
+    except (OSError, ValueError):
+        return True
+
+
+def write_constraints(webui, info, out=None):
+    """colab/constraints.txt plus pins on the torch/torchvision already installed,
+    so neither the sync nor an extension's install.py can replace them."""
+    lines = [Path(webui, "colab", "constraints.txt").read_text(encoding="utf-8").rstrip()]
+    for pkg in ("torch", "torchvision"):
+        if info.get(pkg):
+            lines.append(f"{pkg}=={info[pkg]}")
+    out = str(out or RUNTIME_CONSTRAINTS)
+    Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def _constraint_env(constraints):
     env = os.environ.copy()
-    env["REQS_FILE"] = "requirements_versions.txt"
-    env["WEBUI_LAUNCH_LIVE_OUTPUT"] = "1"
-    for key in ("TORCH_INDEX_URL", "TORCH_COMMAND", "XFORMERS_PACKAGE"):
-        if engine.get(key):
-            env[key] = engine[key]
+    env["PIP_CONSTRAINT"] = constraints
+    env["UV_CONSTRAINT"] = constraints
     return env
 
 
-def launch_args(engine):
-    """Launch flags that exist on reForge HEAD (no --cuda-stream: that is Forge-only)."""
-    args = ["--share", "--enable-insecure-extension-access", "--disable-console-progressbars"]
-    args.append("--xformers" if engine.get("XFORMERS_PACKAGE") else "--opt-sdp-attention")
+def sync_packages(webui, constraints, python=sys.executable):
+    """Install only what requirements_versions.txt lacks or pins differently."""
+    reqs = str(Path(webui) / "requirements_versions.txt")
+    env = _constraint_env(constraints)
+    uv = shutil.which("uv")
+    if uv:
+        try:
+            _run([uv, "pip", "install", "--system", "--break-system-packages", "-c", constraints, "-r", reqs],
+                 "Syncing reForge requirements (uv, system)", env=env)
+            return
+        except RuntimeError as err:
+            print(f"uv sync failed, falling back to pip: {str(err).splitlines()[0]}")
+    _run([str(python), "-m", "pip", "install", "-c", constraints, "-r", reqs],
+         "Syncing reForge requirements (pip, system)", env=env)
+
+
+def pip_check(python=sys.executable):
+    """Log dependency conflicts; never blocks launch (extensions often pin loosely)."""
+    result = subprocess.run([str(python), "-m", "pip", "check"], capture_output=True, text=True)
+    out = ((result.stdout or "") + (result.stderr or "")).strip()
+    if result.returncode:
+        print("WARNING pip check reported conflicts (launch continues):\n" + "\n".join(out.splitlines()[-20:]))
+    else:
+        print("pip check: OK")
+
+
+def build_engine(webui=DEFAULT_WEBUI, reinstall=False):
+    """One call the notebook makes: system torch check, fingerprinted sync, verify."""
+    os.environ["PYTHONUNBUFFERED"] = "1"
+    os.environ["PIP_PROGRESS_BAR"] = "on"
+    os.environ.setdefault("UV_HTTP_TIMEOUT", "180")
+    python = sys.executable
+
+    info = probe(python)
+    gpu_present = gpu_info()[0] > 0
+    note = f"system torch {info['torch']} (cuda {info['cuda']})"
+    if not info["torch"] or (gpu_present and not info["cuda_available"]):
+        # Only replace torch when it is missing or cannot see the GPU.
+        engine = pick_engine()
+        _run([python, "-m"] + engine["TORCH_COMMAND"].split(), "Installing torch engine (system torch unusable)")
+        info = probe(python)
+        note = engine["note"]
+    elif not gpu_present:
+        print("WARNING: no NVIDIA GPU detected. Pick a GPU runtime before launching.")
+
+    constraints = write_constraints(webui, info)
+    fp = fingerprint(info, repo_head(webui))
+    if reinstall or needs_sync(fp):
+        sync_packages(webui, constraints, python)
+        pip_check(python)
+        Path(ENV_MARKER).write_text(json.dumps(fp, indent=2))
+    else:
+        print(f"Environment unchanged ({fp}), skipping package sync. Set reinstall=True to redo.")
+
+    info = probe(python)
+    print("\n--- system engine ---")
+    for key, value in info.items():
+        print(f"  {key}: {value}")
+    if info["gradio"] != "6.33.0":
+        print(f"WARNING: gradio {info['gradio']} != reForge's pinned 6.33.0")
+    return {"python": python, "note": note, "constraints": constraints, "verify": info}
+
+
+def launch_env(engine):
+    """Environment for the launch cell: reForge's knobs plus the constraints,
+    so launch_utils and extension installers keep the synced versions."""
+    env = _constraint_env(engine["constraints"])
+    env["REQS_FILE"] = "requirements_versions.txt"
+    env["WEBUI_LAUNCH_LIVE_OUTPUT"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def launch_args(engine, extra=DEFAULT_LAUNCH_ARGS):
+    """Engine flags only (no theme/layout flags); extra is the user's EXTRA_LAUNCH_ARGS.
+    No --cuda-stream: that is Forge-only."""
+    args = ["--disable-console-progressbars"]
+    args.append("--xformers" if engine["verify"].get("xformers") else "--opt-sdp-attention")
+    for arg in shlex.split(extra or ""):
+        if arg not in args:
+            args.append(arg)
     return args
+
+
+def backup_ui_files(webui):
+    """Move ui-config.json / styles.csv to _ui_backup/ once, so a newer reForge
+    starts from its own default UI schema instead of a stale saved layout."""
+    backup = Path(webui) / "_ui_backup"
+    backup.mkdir(exist_ok=True)
+    for name in ("ui-config.json", "styles.csv"):
+        src, dst = Path(webui) / name, backup / name
+        if src.exists() and not dst.exists():
+            shutil.move(str(src), str(dst))
+            print(f"backed up {name} -> {dst}")
+
+
+def apply_low_vram_profile(webui):
+    """T4 profile: text encoder in RAM, diffusion model owns the VRAM.
+    Option names match modules/shared_options.py."""
+    path = Path(webui) / "config.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.update(LOW_VRAM_SETTINGS)
+    path.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+    print("T4 memory profile applied:", LOW_VRAM_SETTINGS)
 
 
 # ---------------------------------------------------------------- repo / downloads
@@ -266,7 +341,7 @@ def clone_repo(url, path):
 
 
 def clone_extension(url, extensions_dir):
-    name = url.rstrip("/").split("/")[-1]
+    name = url.rstrip("/").split("/")[-1].removesuffix(".git")
     target = Path(extensions_dir) / name
     if target.exists():
         print(f"extension exists: {name}")

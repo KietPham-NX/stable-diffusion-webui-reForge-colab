@@ -10,37 +10,38 @@ bottom.
 
 ## What the cells do
 
-1. **Config** — keys, Drive toggles and model URL lists, grouped per family.
-   Standalone text encoders (MOSS / ANIMA / MiniMax H3) go in
-   `TEXT_ENCODER_URLS` and land in `models/text_encoders/`.
-2. **Install** — clones this repo and builds an isolated venv at `/content/venv`
-   with the engine reForge pins (torch 2.15.0 + xformers 0.0.36 from the CUDA 13
-   index) and the repo's pinned libraries, including gradio 6.33.0. Colab's
-   preinstalled torch never leaks in. When the GPU driver cannot run CUDA 13
-   wheels (driver < 580) or the GPU is pre-Turing, the engine is explicitly
-   downgraded to torch 2.14.1 (cu126) and the UI launches with SDP attention
-   instead of xformers. `setup.py` logs which engine was selected and why.
-3. **Downloads** — Drive links and aria2 downloads into the right model folders.
-4. **Extensions** — clones the extension list and fetches ADetailer / upscaler /
-   ControlNet models.
-5. **Optional** — ArcEnCiel save paths and functional UI defaults (off by
-   default; the UI keeps reForge's default style).
-6. **Launch** — runs `launch.py` from the venv with `--share` and flags that
-   exist on this fork (no Forge-only flags such as `--cuda-stream`).
+1. **Config**: keys (empty by default, fill at run time), per-category
+   `SAVE_*_TO_DRIVE` toggles, `LOW_VRAM_PROFILE` and `EXTRA_LAUNCH_ARGS`
+   (default `--share --enable-insecure-extension-access`).
+2. **Setup**: clones/pulls this repo and runs on Colab's **system Python, no
+   venv**. The preinstalled torch/CUDA is kept when it sees the GPU; it is only
+   replaced (via `pick_engine()`) when missing or GPU-blind. Packages from
+   `requirements_versions.txt` are synced with
+   `uv pip install --system --break-system-packages` (pip fallback) under
+   `colab/constraints.txt` plus a pin on the installed torch/torchvision, then
+   `pip check` logs conflicts without blocking. A fingerprint
+   (`python`, `torch`, `cuda`, `repo_head`) in `/tmp/reforge_system_env.json`
+   skips the sync on unchanged reruns. Drive mounts only when a `SAVE_*` box is
+   ticked.
+3. **Extensions & Models**: idempotent extension clones and aria2 downloads
+   (HF `/blob/` to `/resolve/`, Civitai resolved through its API with SHA256
+   check); existing files are skipped.
+4. **Launch**: moves old `ui-config.json` / `styles.csv` to `_ui_backup/` once,
+   applies the T4 profile, and runs `launch.py` with reForge's default UI (no
+   theme/layout flags) and `PIP_CONSTRAINT` / `UV_CONSTRAINT` set so extension
+   installers keep the synced versions.
 
 ## MOSS on a T4 (16 GB)
 
 `Mossquerade_v1.safetensors` is INT8 ConvRot (5.41 GB), text encoder and VAE not
 merged. Pair it with `qwen3.5_9b_w4a8_gptq` (7.34 GB) and `flux2-vae` (both from
 `Comfy-Org/MOSS-Image`). The bf16 text encoder (19.31 GB) does not fit a T4's
-16 GB VRAM nor Colab's 12.7 GB standard RAM. The notebook's T4 memory profile
-cell sets `dynamic_vram: Enabled`, `vram_headroom: 1.0` and
+16 GB VRAM nor Colab's 12.7 GB standard RAM. `LOW_VRAM_PROFILE` sets `dynamic_vram: Enabled`, `vram_headroom: 1.0` and
 `sd_text_encoder_device: CPU` (option names from `modules/shared_options.py`),
 so the text encoder runs from RAM and the diffusion model owns the VRAM.
 
 ## Notes
 
-- Everything outside the venv (downloads, extensions, config files) is
-  filesystem work, so it runs in the notebook kernel; only `launch.py` runs in
-  the venv.
-- To update the engine pin later, edit the `TARGET_*` constants in `setup.py`.
+- To loosen or tighten what Colab updates may change, edit
+  `colab/constraints.txt` (keep it in agreement with `requirements_versions.txt`).
+- `build_engine(reinstall=True)` forces a resync.
