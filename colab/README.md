@@ -28,6 +28,16 @@ bottom.
 6. **Launch** — runs `launch.py` from the venv with `--share` and flags that
    exist on this fork (no Forge-only flags such as `--cuda-stream`).
 
+## MOSS on a T4 (16 GB)
+
+`Mossquerade_v1.safetensors` is INT8 ConvRot (5.41 GB), text encoder and VAE not
+merged. Pair it with `qwen3.5_9b_w4a8_gptq` (7.34 GB) and `flux2-vae` (both from
+`Comfy-Org/MOSS-Image`). The bf16 text encoder (19.31 GB) does not fit a T4's
+16 GB VRAM nor Colab's 12.7 GB standard RAM. The notebook's T4 memory profile
+cell sets `dynamic_vram: Enabled`, `vram_headroom: 1.0` and
+`sd_text_encoder_device: CPU` (option names from `modules/shared_options.py`),
+so the text encoder runs from RAM and the diffusion model owns the VRAM.
+
 ## Notes
 
 - Everything outside the venv (downloads, extensions, config files) is
