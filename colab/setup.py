@@ -14,14 +14,17 @@ models/Stable-diffusion (see the notebook's config cell).
 Functions here are called from the notebook; nothing runs on import.
 """
 
+import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 # ---------------------------------------------------------------- constants
 # The engine reForge's modules/launch_utils.py installs when left alone.
@@ -267,56 +270,227 @@ def ensure_aria2():
         _run("apt-get -y install -qq aria2", "Installing aria2")
 
 
-def _resolve_url(url, civitai_key=""):
-    """Normalize a model URL: HF /blob/ links, Civitai model-page links and keys."""
-    if "modelVersionId=" in url and "/api/download/" not in url:
-        version = url.split("modelVersionId=")[-1].split("&")[0]
-        host = "/".join(url.split("/")[:3])
-        url = f"{host}/api/download/models/{version}"
-    url = url.replace("/blob/", "/resolve/")
-    if "civitai" in url:
-        url = f"{url}{'&' if '?' in url else '?'}token={civitai_key}"
-    return url
+CIVITAI_DOMAINS = ("civitai.com", "civitai.red")
+CIVITAI_UA = "CivitaiLink:Automatic1111"
 
 
-def _head_filename(url, hf_token=""):
-    """Ask the server which file this URL serves (Civitai content-disposition)."""
-    headers = {"Authorization": f"Bearer {hf_token}"} if "huggingface.co" in url and hf_token else {}
+def _hosts(url):
+    return (
+        next((d for d in CIVITAI_DOMAINS if d in url), None),
+        "huggingface.co" in url,
+    )
+
+
+def _get_json(url, headers=None):
     try:
-        request = urllib.request.Request(url, headers=headers, method="HEAD")
-        response = urllib.request.urlopen(request, timeout=30)
-        disposition = response.headers.get("Content-Disposition", "")
-        if "filename=" in disposition:
-            name = disposition.split("filename=")[-1].strip(' ";')
-            return unquote(name) or None
+        request = urllib.request.Request(url, headers=headers or {"User-Agent": CIVITAI_UA})
+        return json.loads(urllib.request.urlopen(request, timeout=20).read().decode("utf-8"))
     except Exception:
-        pass
-    return None
+        return None
+
+
+class CivitaiInfo:
+    """Resolve a Civitai URL through its API: real filename, direct link, SHA256,
+    preview image and trigger words (segsmaker-style metadata)."""
+
+    def __init__(self, data, version, f):
+        self.data, self.version, self.f = data, version, f
+
+    @classmethod
+    def from_url(cls, url):
+        civitai, _ = _hosts(url)
+        if not civitai:
+            return None
+        url = re.sub(r"([?&])token=[^&]+", "", url)
+        query = parse_qs(urlparse(url).query)
+        version_id = query.get("modelVersionId", [None])[0]
+        m = re.search(r"/api/download/models/(\d+)", url)
+        if m:
+            version_id = m.group(1)
+        if version_id:
+            data = _get_json(f"https://{civitai}/api/v1/model-versions/{version_id}")
+            if not data:
+                return None
+            version = data
+        else:
+            m = re.search(r"/models/(\d+)", url)
+            if not m:
+                return None
+            data = _get_json(f"https://{civitai}/api/v1/models/{m.group(1)}")
+            if not data:
+                return None
+            version = (data.get("modelVersions") or [{}])[0]
+        files = version.get("files") or []
+        wanted = query.get("fileId", [None])[0]
+        f = None
+        if wanted:
+            f = next((x for x in files if str(x.get("id")) == wanted), None)
+        if f is None:
+            f = next((x for x in files if x.get("downloadUrl") and x["downloadUrl"].split("?")[0] == url.split("?")[0]), None)
+        if f is None:
+            f = next((x for x in files if x.get("downloadUrl")), None)
+        return cls(data, version, f) if f else None
+
+    @property
+    def filename(self):
+        return (self.f or {}).get("name") or self.version.get("name")
+
+    @property
+    def sha256(self):
+        return ((self.f or {}).get("hashes") or {}).get("SHA256")
+
+    @property
+    def download_url(self):
+        return (self.f or {}).get("downloadUrl")
+
+    @property
+    def preview_url(self):
+        for img in self.version.get("images") or []:
+            u = img.get("url", "")
+            if u and not u.lower().endswith((".mp4", ".gif")):
+                return u
+        return None
+
+    @property
+    def activation_text(self):
+        return ", ".join(self.version.get("trainedWords") or [])
+
+    @property
+    def early_access(self):
+        return self.version.get("availability") == "EarlyAccess" or bool(self.version.get("earlyAccessEndsAt"))
+
+    def extras(self, folder, filename):
+        """Write <stem>.json (trigger words / ids / hash) and <stem>.preview.png."""
+        try:
+            stem = Path(filename).stem
+            info = Path(folder) / f"{stem}.json"
+            if not info.exists():
+                info.write_text(json.dumps({
+                    "activation text": self.activation_text,
+                    "sd version": self.version.get("baseModel", ""),
+                    "modelId": self.data.get("id") or self.version.get("modelId"),
+                    "modelVersionId": self.version.get("id"),
+                    "sha256": self.sha256,
+                }, indent=4))
+            preview = self.preview_url
+            png = Path(folder) / f"{stem}.preview.png"
+            if preview and not png.exists():
+                request = urllib.request.Request(preview, headers={"User-Agent": CIVITAI_UA})
+                blob = urllib.request.urlopen(request, timeout=30).read()
+                from PIL import Image
+                image = Image.open(io.BytesIO(blob))
+                w, h = image.size
+                size = 512
+                image = image.resize((size, int(h * size / w)) if w > h else (int(w * size / h), size), Image.LANCZOS)
+                image.save(png, format="PNG")
+        except Exception as err:
+            print(f"  (extras skipped: {err})")
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _aria2(url, target, headers, retries=1):
+    cmd = ["aria2c", "--allow-overwrite=true", "--console-log-level=error", "--stderr=true",
+           "-c", "-x16", "-s16", "-k1M",
+           *[f"--header={h}" for h in headers],
+           "-d", str(target.parent), "-o", target.name, url]
+    for attempt in range(retries):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        out = (result.stderr or "") + (result.stdout or "")
+        if result.returncode == 0:
+            return True
+        # HF xet bridge transient 403s clear after a short wait
+        if "xet-bridge" in out and "status=403" in out and attempt + 1 < retries:
+            print(f"  retrying {target.name} [{attempt + 1}/{retries}]")
+            import time
+            time.sleep(1)
+            continue
+        print(f"  aria2 failed for {target.name}:\n{out[-800:]}")
+        return False
+    return False
 
 
 def download(url, dest_dir, filename=None, civitai_key="", hf_token=""):
-    """aria2c one file. Handles HF /blob/ links, Civitai links, HF tokens and Civitai keys."""
+    """Download one file the segsmaker way.
+
+    Handles Civitai model pages / version links / api links (resolved through the
+    Civitai API: true filename, SHA256 check, preview + trigger-word sidecars),
+    HF /blob/ links and tokens, and generic URLs. Honors ``url [name]`` and
+    ``url [path] [name]`` by way of the %download magic.
+    """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    url = _resolve_url(url, civitai_key)
 
-    filename = filename or unquote(url.split("/")[-1].split("?")[0])
-    if not filename.endswith((".safetensors", ".ckpt", ".pt", ".pth", ".onnx", ".bin", ".sft", ".gguf")):
-        filename = _head_filename(url, hf_token) or filename
-    if filename.isdigit() or not Path(filename).suffix:
-        filename = f"model_{filename}.safetensors"
+    # local .txt list -> download every line
+    if url.endswith(".txt") and Path(url).expanduser().is_file():
+        for line in Path(url).expanduser().read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                download(line, dest_dir, civitai_key=civitai_key, hf_token=hf_token)
+        return
+
+    info = CivitaiInfo.from_url(url)
+    civitai_host, _ = _hosts(url)
+    if civitai_host and not info:
+        raise RuntimeError("Civitai API could not resolve this link (deleted version?)")
+    if info and info.early_access:
+        print(f"  {url}\n  -> the model is in early access, not downloadable yet")
+        return
+
+    headers = []
+    sha = None
+    if info:
+        sha = info.sha256
+        filename = filename or info.filename
+        url = info.download_url or url
+        civitai, _ = _hosts(url)
+        if civitai_key:
+            # preflight: follow redirects to the CDN with the bearer token so
+            # aria2 gets a plain URL (aria2 does not re-send auth on redirect)
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": CIVITAI_UA,
+                                                               "Authorization": f"Bearer {civitai_key}"})
+                response = urllib.request.urlopen(request, timeout=30)
+                if response.url and response.url != url:
+                    url = response.url
+                response.close()
+            except Exception as err:
+                print(f"  preflight failed ({err}); sending Authorization header to aria2")
+                headers.append(f"Authorization: Bearer {civitai_key}")
+        headers.append(f"User-Agent: {CIVITAI_UA}")
+    else:
+        headers.append("User-Agent: Mozilla/5.0")
+        if "huggingface.co" in url:
+            url = url.replace("/blob/", "/resolve/")
+            if hf_token:
+                headers.append(f"Authorization: Bearer {hf_token}")
+        filename = filename or unquote(urlparse(url).path.rsplit("/", 1)[-1])
+
+    if not filename or not Path(filename).suffix:
+        filename = filename or f"model_{hashlib.sha1(url.encode()).hexdigest()[:10]}.safetensors"
     target = dest_dir / filename
     if target.exists():
         print(f"skip (exists): {filename}")
         return target
 
-    headers = []
-    if "huggingface.co" in url and hf_token:
-        headers = [f"--header=Authorization: Bearer {hf_token}"]
     print(f"downloading: {filename}")
-    _run(["aria2c", "--console-log-level=error", "-c", "-x", "16", "-s", "16", "-k", "1M",
-          url, *headers, "-d", str(dest_dir), "-o", filename],
-         f"aria2c {filename}")
+    ok = _aria2(url, target, headers, retries=20 if "huggingface.co" in url else 1)
+    if not ok:
+        raise RuntimeError(f"aria2 failed for {url}")
+
+    if sha:
+        actual = _sha256(target)
+        if actual.lower() != sha.lower():
+            raise RuntimeError(f"SHA256 mismatch for {filename}: got {actual}, expected {sha}")
+        print(f"  sha256 OK: {filename}")
+    if info:
+        info.extras(dest_dir, filename)
     return target
 
 
@@ -371,11 +545,31 @@ def register_magics(civitai_key="", hf_token=""):
         raise RuntimeError("register_magics must run inside IPython/Colab")
 
     def download_magic(line):
-        url = line.split(" #")[0].strip()
-        if not url or url.startswith("#"):
+        line = line.split("#", 1)[0].strip()
+        if not line:
             return
+        parts = line.split()
+        url, dest, name = parts[0], os.getcwd(), None
+        is_path = lambda s: "/" in s or s.startswith("~")
+
+        if len(parts) == 2:
+            if is_path(parts[1]):
+                dest = parts[1]
+            else:
+                name = parts[1]
+        elif len(parts) >= 3:
+            a, b = parts[1], parts[2]
+            if is_path(b) and not is_path(a):
+                dest, name = b, a
+            elif is_path(a) and not is_path(b):
+                dest, name = a, b
+            elif not Path(b).suffix and Path(a).suffix:
+                dest, name = b, a
+            else:
+                dest, name = a, b
+
         try:
-            download(url, os.getcwd(), civitai_key=civitai_key, hf_token=hf_token)
+            download(url, dest, filename=name, civitai_key=civitai_key, hf_token=hf_token)
         except RuntimeError as err:
             print(f"FAILED: {url} ({err})")
 
