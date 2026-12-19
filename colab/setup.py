@@ -44,14 +44,18 @@ DEFAULT_VENV = "/content/venv"
 
 # ---------------------------------------------------------------- helpers
 def _run(cmd, step, cwd=None, env=None):
-    """Run a command as a list (or shell string), fail loudly on error."""
+    """Run a command, capture its output, and fail loudly WITH the output tail."""
     print(f"\n=== {step} ===")
     if isinstance(cmd, str):
-        result = subprocess.run(cmd, shell=True, cwd=cwd, env=env)
+        result = subprocess.run(cmd, shell=True, cwd=cwd, env=env, capture_output=True, text=True)
     else:
-        result = subprocess.run(cmd, cwd=cwd, env=env)
+        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    out = ((result.stdout or "") + (result.stderr or "")).strip()
+    if out:
+        tail = out.splitlines()[-15:]
+        print("\n".join(tail))
     if result.returncode != 0:
-        raise RuntimeError(f"{step} failed (exit {result.returncode})")
+        raise RuntimeError(f"{step} failed (exit {result.returncode})\n{out[-2000:]}")
     return result
 
 
@@ -151,12 +155,18 @@ def pick_engine():
 
 
 def create_venv(venv=DEFAULT_VENV, webui=DEFAULT_WEBUI):
-    """Create the isolated venv (no system site packages: Colab's torch can't leak in)."""
+    """Create the isolated venv (no system site packages: Colab's torch can't leak in).
+
+    A venv left behind by a failed run is health-checked and rebuilt."""
     venv = Path(venv)
     python = _venv_python(venv)
     if python.exists():
-        print(f"venv exists: {venv}")
-        return python
+        check = subprocess.run([str(python), "-m", "pip", "--version"], capture_output=True, text=True)
+        if check.returncode == 0:
+            print(f"venv exists: {venv}")
+            return python
+        print(f"venv at {venv} is broken ({check.stderr.strip()[:120]}), rebuilding")
+        shutil.rmtree(venv)
     _run([sys.executable, "-m", "venv", str(venv)], f"Creating venv at {venv}")
     # Always keep pip fresh enough for the pinned wheels.
     _run([str(python), "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools>=77.0.3,<81"],
