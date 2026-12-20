@@ -25,6 +25,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -507,7 +508,6 @@ def _aria2(url, target, headers, retries=1):
         # HF xet bridge transient 403s clear after a short wait
         if "xet-bridge" in out and "status=403" in out and attempt + 1 < retries:
             print(f"  retrying {target.name} [{attempt + 1}/{retries}]")
-            import time
             time.sleep(1)
             continue
         print(f"  aria2 failed for {target.name}:\n{out[-800:]}")
@@ -597,11 +597,15 @@ def download_all(links, dest_dir, label, civitai_key="", hf_token=""):
     if not links:
         return
     print(f"\n--- {label} ({len(links)}) ---")
+    group_start = time.monotonic()
     for url in links:
+        start = time.monotonic()
         try:
             download(url, dest_dir, civitai_key=civitai_key, hf_token=hf_token)
         except RuntimeError as err:
             print(f"FAILED: {url} ({err})")
+        print(f"  [{time.monotonic() - start:.1f}s] {url}")
+    print(f"--- {label}: {time.monotonic() - group_start:.1f}s ---")
 
 
 def link_dir(target, link):
