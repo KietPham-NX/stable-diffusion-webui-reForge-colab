@@ -16,6 +16,7 @@ Functions here are called from the notebook; nothing runs on import.
 """
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -44,6 +45,9 @@ DEFAULT_WEBUI = "/content/stable-diffusion-webui-reForge"
 ENV_MARKER = "/tmp/reforge_system_env.json"
 RUNTIME_CONSTRAINTS = "/tmp/reforge_constraints.txt"
 DEFAULT_LAUNCH_ARGS = "--share --enable-insecure-extension-access"
+# Preinstalled on Colab, need protobuf>=5 and break under reForge's protobuf 3.20 pin:
+# pytorch_lightning imports wandb and only catches ModuleNotFoundError.
+COLAB_CONFLICTS = ("wandb",)
 LOW_VRAM_SETTINGS = {
     "dynamic_vram": "Enabled",
     "vram_headroom": 1.0,
@@ -236,6 +240,13 @@ def sync_packages(webui, constraints, python=sys.executable):
          "Syncing reForge requirements (pip, system)", env=env)
 
 
+def remove_conflicts(python=sys.executable):
+    present = [name for name in COLAB_CONFLICTS if importlib.util.find_spec(name)]
+    if present:
+        _run([str(python), "-m", "pip", "uninstall", "-y", *present],
+             f"Removing packages that break reForge imports: {' '.join(present)}")
+
+
 def pip_check(python=sys.executable):
     """Log dependency conflicts; never blocks launch (extensions often pin loosely)."""
     result = subprocess.run([str(python), "-m", "pip", "check"], capture_output=True, text=True)
@@ -269,6 +280,7 @@ def build_engine(webui=DEFAULT_WEBUI, reinstall=False):
     fp = fingerprint(info, repo_head(webui))
     if reinstall or needs_sync(fp):
         sync_packages(webui, constraints, python)
+        remove_conflicts(python)
         pip_check(python)
         Path(ENV_MARKER).write_text(json.dumps(fp, indent=2))
     else:
@@ -368,7 +380,7 @@ def _hosts(url):
 
 def _get_json(url, headers=None):
     try:
-        request = urllib.request.Request(url, headers=headers or {"User-Agent": CIVITAI_UA})
+        request = urllib.request.Request(url, headers={"User-Agent": CIVITAI_UA, **(headers or {})})
         return json.loads(urllib.request.urlopen(request, timeout=20).read().decode("utf-8"))
     except Exception:
         return None
@@ -382,10 +394,12 @@ class CivitaiInfo:
         self.data, self.version, self.f = data, version, f
 
     @classmethod
-    def from_url(cls, url):
+    def from_url(cls, url, civitai_key=""):
         civitai, _ = _hosts(url)
         if not civitai:
             return None
+        # restricted models answer "not found" to anonymous metadata requests
+        auth = {"Authorization": f"Bearer {civitai_key}"} if civitai_key else None
         url = re.sub(r"([?&])token=[^&]+", "", url)
         query = parse_qs(urlparse(url).query)
         version_id = query.get("modelVersionId", [None])[0]
@@ -393,7 +407,7 @@ class CivitaiInfo:
         if m:
             version_id = m.group(1)
         if version_id:
-            data = _get_json(f"https://{civitai}/api/v1/model-versions/{version_id}")
+            data = _get_json(f"https://{civitai}/api/v1/model-versions/{version_id}", auth)
             if not data:
                 return None
             version = data
@@ -401,7 +415,7 @@ class CivitaiInfo:
             m = re.search(r"/models/(\d+)", url)
             if not m:
                 return None
-            data = _get_json(f"https://{civitai}/api/v1/models/{m.group(1)}")
+            data = _get_json(f"https://{civitai}/api/v1/models/{m.group(1)}", auth)
             if not data:
                 return None
             version = (data.get("modelVersions") or [{}])[0]
@@ -520,7 +534,7 @@ def download(url, dest_dir, filename=None, civitai_key="", hf_token=""):
                 download(line, dest_dir, civitai_key=civitai_key, hf_token=hf_token)
         return
 
-    info = CivitaiInfo.from_url(url)
+    info = CivitaiInfo.from_url(url, civitai_key)
     civitai_host, _ = _hosts(url)
     if civitai_host and not info:
         raise RuntimeError("Civitai API could not resolve this link (deleted version?)")

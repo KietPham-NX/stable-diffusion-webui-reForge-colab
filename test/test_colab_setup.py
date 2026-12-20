@@ -81,3 +81,19 @@ def test_low_vram_profile_merges(tmp_path):
     setup.apply_low_vram_profile(tmp_path)
     cfg = json.loads((tmp_path / "config.json").read_text())
     assert cfg["keep"] == 1 and cfg["vram_headroom"] == 1.0 and cfg["sd_text_encoder_device"] == "CPU"
+
+
+def test_remove_conflicts_uninstalls_only_present(monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup, "COLAB_CONFLICTS", ("json", "surely_missing_pkg_xyz"))
+    monkeypatch.setattr(setup, "_run", lambda cmd, step, **k: calls.append(cmd))
+    setup.remove_conflicts("py")
+    assert calls == [["py", "-m", "pip", "uninstall", "-y", "json"]]
+
+
+def test_civitai_metadata_sends_key(monkeypatch):
+    seen = []
+    monkeypatch.setattr(setup, "_get_json", lambda url, headers=None: seen.append(headers))
+    setup.CivitaiInfo.from_url("https://civitai.com/api/download/models/1", civitai_key="k")
+    setup.CivitaiInfo.from_url("https://civitai.com/api/download/models/1")
+    assert seen == [{"Authorization": "Bearer k"}, None]
