@@ -26,9 +26,10 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 # ---------------------------------------------------------------- constants
 # The engine reForge's modules/launch_utils.py installs when left alone.
@@ -52,7 +53,8 @@ COLAB_CONFLICTS = ("wandb",)
 LOW_VRAM_SETTINGS = {
     "dynamic_vram": "Enabled",
     "vram_headroom": 1.0,
-    "sd_text_encoder_device": "CPU",
+    # CPU text encoding of a 9B TE on Colab's 2 vCPUs stalls for minutes
+    "sd_text_encoder_device": "Default",
     "sd_vae_dtype": "Automatic",
     "sd_unet_device": "Default",
 }
@@ -330,7 +332,7 @@ def backup_ui_files(webui):
 
 
 def apply_low_vram_profile(webui):
-    """T4 profile: text encoder in RAM, diffusion model owns the VRAM.
+    """T4 profile: dynamic VRAM offload, text encoder on the GPU.
     Option names match modules/shared_options.py."""
     path = Path(webui) / "config.json"
     try:
@@ -487,6 +489,27 @@ class CivitaiInfo:
             print(f"  (extras skipped: {err})")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _civitai_signed_url(url, civitai_key):
+    """Ask Civitai for the signed CDN link without following it: urllib and
+    aria2 both forward the bearer token on redirect, and S3 answers 400 to a
+    presigned URL that also carries an Authorization header."""
+    request = urllib.request.Request(url, headers={"User-Agent": CIVITAI_UA,
+                                                   "Authorization": f"Bearer {civitai_key}"})
+    try:
+        urllib.request.build_opener(_NoRedirect).open(request, timeout=30).close()
+    except urllib.error.HTTPError as err:
+        location = err.headers.get("Location")
+        if 300 <= err.code < 400 and location:
+            return urljoin(url, location)
+        raise
+    return url
+
+
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -548,20 +571,11 @@ def download(url, dest_dir, filename=None, civitai_key="", hf_token=""):
         sha = info.sha256
         filename = filename or info.filename
         url = info.download_url or url
-        civitai, _ = _hosts(url)
         if civitai_key:
-            # preflight: follow redirects to the CDN with the bearer token so
-            # aria2 gets a plain URL (aria2 does not re-send auth on redirect)
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": CIVITAI_UA,
-                                                               "Authorization": f"Bearer {civitai_key}"})
-                response = urllib.request.urlopen(request, timeout=30)
-                if response.url and response.url != url:
-                    url = response.url
-                response.close()
+                url = _civitai_signed_url(url, civitai_key)
             except Exception as err:
-                print(f"  preflight failed ({err}); sending Authorization header to aria2")
-                headers.append(f"Authorization: Bearer {civitai_key}")
+                print(f"  Civitai link resolve failed ({err}); trying without the key")
         headers.append(f"User-Agent: {CIVITAI_UA}")
     else:
         headers.append("User-Agent: Mozilla/5.0")

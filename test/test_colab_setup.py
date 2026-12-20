@@ -80,7 +80,7 @@ def test_low_vram_profile_merges(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"keep": 1, "vram_headroom": 3}))
     setup.apply_low_vram_profile(tmp_path)
     cfg = json.loads((tmp_path / "config.json").read_text())
-    assert cfg["keep"] == 1 and cfg["vram_headroom"] == 1.0 and cfg["sd_text_encoder_device"] == "CPU"
+    assert cfg["keep"] == 1 and cfg["vram_headroom"] == 1.0 and cfg["sd_text_encoder_device"] == "Default"
 
 
 def test_remove_conflicts_uninstalls_only_present(monkeypatch):
@@ -97,3 +97,31 @@ def test_civitai_metadata_sends_key(monkeypatch):
     setup.CivitaiInfo.from_url("https://civitai.com/api/download/models/1", civitai_key="k")
     setup.CivitaiInfo.from_url("https://civitai.com/api/download/models/1")
     assert seen == [{"Authorization": "Bearer k"}, None]
+
+
+def test_civitai_signed_url_stops_at_redirect():
+    import http.server
+    import threading
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(307 if self.headers.get("Authorization") == "Bearer k" else 401)
+            self.send_header("Location", "/signed?X-Amz-Signature=1")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        assert setup._civitai_signed_url(f"{base}/api/download/models/1", "k") == f"{base}/signed?X-Amz-Signature=1"
+        with pytest.raises(setup.urllib.error.HTTPError):
+            setup._civitai_signed_url(f"{base}/api/download/models/1", "bad")
+    finally:
+        server.shutdown()
+    assert [p for p, _ in seen] == ["/api/download/models/1"] * 2

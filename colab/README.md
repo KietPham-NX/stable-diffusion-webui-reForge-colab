@@ -37,8 +37,10 @@ bottom.
 merged. Pair it with `qwen3.5_9b_w4a8_gptq` (7.34 GB) and `flux2-vae` (both from
 `Comfy-Org/MOSS-Image`). The bf16 text encoder (19.31 GB) does not fit a T4's
 16 GB VRAM nor Colab's 12.7 GB standard RAM. `LOW_VRAM_PROFILE` sets `dynamic_vram: Enabled`, `vram_headroom: 1.0` and
-`sd_text_encoder_device: CPU` (option names from `modules/shared_options.py`),
-so the text encoder runs from RAM and the diffusion model owns the VRAM.
+`sd_text_encoder_device: Default` (option names from `modules/shared_options.py`):
+dynamic VRAM offloads what does not fit, while text encoding on Colab's CPU stalls
+for minutes. In the UI pick `qwen3.5_9b_w4a8_gptq` as Text Encoder and `flux2-vae`
+as SD VAE: Automatic only matches the bf16 text encoder's name.
 
 ## Notes
 
