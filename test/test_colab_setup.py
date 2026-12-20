@@ -62,6 +62,7 @@ def test_launch_args_and_env_have_no_theme():
     assert "--share" in setup.launch_args(engine)
     assert "--theme" not in setup.launch_args(engine)
     assert "--xformers" in setup.launch_args({"verify": {"xformers": "0.0.36"}}, "")
+    assert "--skip-torch-cuda-test" in setup.launch_args({"verify": {"cuda_available": True}}, "")
     env = setup.launch_env(engine)
     assert env["PIP_CONSTRAINT"] == env["UV_CONSTRAINT"] == "/tmp/c.txt"
 
@@ -125,3 +126,25 @@ def test_civitai_signed_url_stops_at_redirect():
     finally:
         server.shutdown()
     assert [p for p, _ in seen] == ["/api/download/models/1"] * 2
+
+
+def test_download_groups_runs_files_in_parallel(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    active, peak, lock = [0], [0], threading.Lock()
+
+    def fake_download(url, dest, civitai_key="", hf_token=""):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.1)
+        with lock:
+            active[0] -= 1
+        if url == "bad":
+            raise RuntimeError("aria2 failed")
+
+    monkeypatch.setattr(setup, "download", fake_download)
+    groups = [("A", tmp_path, ["a1", "bad"]), ("B", tmp_path, ["b1", "b2"])]
+    assert setup.download_groups(groups, workers=4) == ["bad"]
+    assert peak[0] == 4

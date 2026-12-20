@@ -28,6 +28,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -313,6 +314,9 @@ def launch_args(engine, extra=DEFAULT_LAUNCH_ARGS):
     No --cuda-stream: that is Forge-only."""
     args = ["--disable-console-progressbars"]
     args.append("--xformers" if engine["verify"].get("xformers") else "--opt-sdp-attention")
+    if engine["verify"].get("cuda_available"):
+        # build_engine's probe already ran torch on the GPU; launch.py would redo it in a new process
+        args.append("--skip-torch-cuda-test")
     for arg in shlex.split(extra or ""):
         if arg not in args:
             args.append(arg)
@@ -620,6 +624,31 @@ def download_all(links, dest_dir, label, civitai_key="", hf_token=""):
             print(f"FAILED: {url} ({err})")
         print(f"  [{time.monotonic() - start:.1f}s] {url}")
     print(f"--- {label}: {time.monotonic() - group_start:.1f}s ---")
+
+
+def download_groups(groups, civitai_key="", hf_token="", workers=4):
+    """Download every (label, dest_dir, links) group through one pool, ``workers``
+    files at a time. Returns the links that failed."""
+    jobs = [(label, dest, url) for label, dest, links in groups for url in links]
+    print(f"\n--- {len(jobs)} downloads, {workers} at a time ---", flush=True)
+
+    def fetch(job):
+        label, dest, url = job
+        start = time.monotonic()
+        failed = None
+        try:
+            download(url, dest, civitai_key=civitai_key, hf_token=hf_token)
+        except RuntimeError as err:
+            print(f"FAILED [{label}]: {url} ({err})", flush=True)
+            failed = url
+        print(f"  [{time.monotonic() - start:.1f}s] {label}: {url}", flush=True)
+        return failed
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        failed = [url for url in pool.map(fetch, jobs) if url]
+    print(f"--- all downloads: {time.monotonic() - start:.1f}s, {len(failed)} failed ---", flush=True)
+    return failed
 
 
 def link_dir(target, link):

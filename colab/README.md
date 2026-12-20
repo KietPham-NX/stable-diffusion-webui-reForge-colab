@@ -23,13 +23,15 @@ bottom.
    (`python`, `torch`, `cuda`, `repo_head`) in `/tmp/reforge_system_env.json`
    skips the sync on unchanged reruns. Drive mounts only when a `SAVE_*` box is
    ticked.
-3. **Extensions & Models**: idempotent extension clones and aria2 downloads
-   (HF `/blob/` to `/resolve/`, Civitai resolved through its API with SHA256
-   check); existing files are skipped.
+3. **Extensions & Models**: idempotent extension clones, then every model group
+   downloads through one pool, `DOWNLOAD_WORKERS` files at a time (aria2, 16
+   connections per file; HF `/blob/` to `/resolve/`, Civitai resolved through
+   its API with SHA256 check); existing files are skipped.
 4. **Launch**: moves old `ui-config.json` / `styles.csv` to `_ui_backup/` once,
    applies the T4 profile, and runs `launch.py` with reForge's default UI (no
-   theme/layout flags) and `PIP_CONSTRAINT` / `UV_CONSTRAINT` set so extension
-   installers keep the synced versions.
+   theme/layout flags), `--skip-torch-cuda-test` when cell 2 already saw the
+   GPU, and `PIP_CONSTRAINT` / `UV_CONSTRAINT` set so extension installers keep
+   the synced versions.
 
 ## MOSS on a T4 (16 GB)
 
