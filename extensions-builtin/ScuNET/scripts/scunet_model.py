@@ -1,3 +1,4 @@
+from functools import lru_cache
 import os
 import sys
 
@@ -38,35 +39,33 @@ class UpscalerScuNET(modules.upscaler.Upscaler):
         self.scalers = scalers
 
     def do_upscale(self, img: PIL.Image.Image, selected_file):
-        devices.torch_gc()
+        device = devices.get_device_for('scunet')
+        upscaler_utils.prepare_upscaler_memory(device)
         try:
             model = self.load_model(selected_file)
         except Exception as e:
             print(f"ScuNET: Unable to load model from {selected_file}: {e}", file=sys.stderr)
             return img
 
-        try:
-            img = upscaler_utils.upscale_2(
-                img,
-                model,
-                tile_size=shared.opts.SCUNET_tile,
-                tile_overlap=shared.opts.SCUNET_tile_overlap,
-                scale=1,  # ScuNET is a denoising model, not an upscaler
-                desc='ScuNET',
-            )
-        finally:
-            with torch.inference_mode(False), torch.no_grad():
-                model.to(devices.cpu)
-            devices.torch_gc()
-        return img
+        return upscaler_utils.upscale_with_offload(
+            model=model,
+            img=img,
+            device=device,
+            tile_size=shared.opts.SCUNET_tile,
+            tile_overlap=shared.opts.SCUNET_tile_overlap,
+            desc='ScuNET',
+        )
 
     def load_model(self, path: str):
-        device = devices.get_device_for('scunet')
         if path.startswith("http"):
             filename = modelloader.load_file_from_url(path, model_dir=self.model_download_path, file_name=os.path.basename(path))
         else:
             filename = path
-        return modelloader.load_spandrel_model(filename, device=device, expected_architecture='SCUNet')
+        return self._load_model_cached(filename, bool(getattr(shared.opts, 'prefer_fp16_upscalers', False)))
+
+    @lru_cache(maxsize=2)
+    def _load_model_cached(self, filename: str, prefer_half: bool):
+        return modelloader.load_spandrel_model(filename, device=devices.cpu, prefer_half=prefer_half, expected_architecture='SCUNet')
 
 
 def on_ui_settings():

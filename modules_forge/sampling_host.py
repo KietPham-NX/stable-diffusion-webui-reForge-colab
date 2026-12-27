@@ -273,6 +273,102 @@ def _control_needs_full_batch(conds, batch_size):
     return False
 
 
+_ROW_UUID_CACHE: dict[tuple[object, int], object] = {}
+
+
+class RowCondsPassCache:
+    """Pass-scoped holder (non-dict so `copy_nested_dicts` preserves reference identity across `model_options` clones)."""
+
+    __slots__ = ("entry",)
+
+    def __init__(self):
+        self.entry = None
+
+
+def _get_pass_row_cache_local():
+    import threading
+
+    global _PASS_ROW_CACHE
+    if _PASS_ROW_CACHE is None:
+        _PASS_ROW_CACHE = threading.local()
+    return _PASS_ROW_CACHE
+
+
+_PASS_ROW_CACHE = None
+
+
+def clear_row_conds_cache():
+    _ROW_UUID_CACHE.clear()
+    if _PASS_ROW_CACHE is not None:
+        cur = getattr(_PASS_ROW_CACHE, "cache", None)
+        if isinstance(cur, RowCondsPassCache):
+            cur.entry = None
+        _PASS_ROW_CACHE.cache = None
+
+
+def _row_uuid(base_uuid, row: int):
+    import uuid
+
+    key = (base_uuid, row)
+    cached = _ROW_UUID_CACHE.get(key)
+    if cached is None:
+        if len(_ROW_UUID_CACHE) >= 2048:
+            _ROW_UUID_CACHE.clear()
+        cached = uuid.uuid5(base_uuid, f"row:{row}")
+        _ROW_UUID_CACHE[key] = cached
+    return cached
+
+
+def _conds_row_cache_sig(conds, batch_size: int):
+    """Return `(scalar_sig, ref_tuple)` using live object references (never bare `id()`) to prevent ABA reuse."""
+    scalars = [batch_size]
+    refs = []
+    for cond in conds:
+        if cond is None:
+            scalars.append(None)
+            continue
+        c_scalars = []
+        for x in cond:
+            if not isinstance(x, dict):
+                return None
+            refs.append(x)
+            mc = x.get('model_conds')
+            mc_keys = None
+            if isinstance(mc, dict):
+                mc_keys = tuple(mc.keys())
+                for mv in mc.values():
+                    refs.append(mv)
+                    if hasattr(mv, 'cond'):
+                        refs.append(mv.cond)
+            refs.append(x.get('cross_attn'))
+            refs.append(x.get('pooled_output'))
+            refs.append(x.get('mask'))
+            refs.append(x.get('control'))
+            c_scalars.append((
+                x.get('uuid'),
+                x.get('_batch_row'),
+                mc_keys,
+                x.get('strength'),
+                x.get('timestep_start'),
+                x.get('timestep_end'),
+                len(x),
+            ))
+        scalars.append(tuple(c_scalars))
+    return tuple(scalars), tuple(refs)
+
+
+def _row_sig_matches(cur_sig, cached_sig) -> bool:
+    if cur_sig is None or cached_sig is None:
+        return False
+    cur_scalars, cur_refs = cur_sig
+    cached_scalars, cached_refs = cached_sig
+    return (
+        cur_scalars == cached_scalars
+        and len(cur_refs) == len(cached_refs)
+        and all(a is b for a, b in zip(cur_refs, cached_refs))
+    )
+
+
 def parallel_rows_calc_cond_batch(executor, model, conds, x_in, timestep, model_options):
     import uuid
     import torch
@@ -289,38 +385,70 @@ def parallel_rows_calc_cond_batch(executor, model, conds, x_in, timestep, model_
     if not has_rows and _control_needs_full_batch(conds, batch_size):
         return executor(model, conds, x_in, timestep, model_options)
 
+    # Use a pass-scoped cache (on model_options or active sample_native scope); never retain GPU tensors globally.
+    pass_cache = None
+    if isinstance(model_options, dict) and '_reforge_row_conds_cache' in model_options:
+        pass_cache = model_options['_reforge_row_conds_cache']
+    else:
+        tls = _get_pass_row_cache_local()
+        pass_cache = getattr(tls, 'cache', None)
+
+    cur_sig = _conds_row_cache_sig(conds, batch_size) if pass_cache is not None else None
+    if isinstance(pass_cache, RowCondsPassCache):
+        cached_entry = pass_cache.entry
+    elif isinstance(pass_cache, dict):
+        cached_entry = pass_cache.get('entry')
+    else:
+        cached_entry = None
+    if cached_entry is not None and _row_sig_matches(cur_sig, cached_entry[0]):
+        pre_sliced_rows = cached_entry[1]
+    else:
+        pre_sliced_rows = []
+        for row in range(batch_size):
+            conds_row = []
+            for cond in conds:
+                if cond is None:
+                    conds_row.append(None)
+                    continue
+                sliced = []
+                for x in cond:
+                    if '_batch_row' in x and x['_batch_row'] != row:
+                        continue
+                    x_slice = {k: v for k, v in x.items() if k != '_batch_row'}
+                    if '_batch_row' not in x and row > 0 and isinstance(x_slice.get('uuid'), uuid.UUID):
+                        x_slice['uuid'] = _row_uuid(x_slice['uuid'], row)
+                    mc = dict(x['model_conds'])
+                    for mk, mv in mc.items():
+                        if isinstance(mv, comfy.conds.CONDList):
+                            if any(isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in mv.cond):
+                                mc[mk] = mv._copy_with([
+                                    t[row:row + 1].contiguous() if isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size else t
+                                    for t in mv.cond
+                                ])
+                        elif isinstance(mv, comfy.conds.CONDRegular) and not isinstance(mv, comfy.conds.CONDConstant) and isinstance(mv.cond, torch.Tensor) and mv.cond.ndim >= 1 and mv.cond.shape[0] == batch_size:
+                            mc[mk] = mv._copy_with(mv.cond[row:row + 1].contiguous())
+                    x_slice['model_conds'] = mc
+                    for tk in ('cross_attn', 'pooled_output', 'mask'):
+                        if isinstance(x_slice.get(tk), torch.Tensor) and x_slice[tk].ndim >= 1 and x_slice[tk].shape[0] == batch_size:
+                            x_slice[tk] = x_slice[tk][row:row + 1].contiguous()
+                    sliced.append(x_slice)
+                conds_row.append(sliced)
+            pre_sliced_rows.append(conds_row)
+        if pass_cache is not None and cur_sig is not None:
+            if isinstance(pass_cache, RowCondsPassCache):
+                pass_cache.entry = (cur_sig, pre_sliced_rows)
+            elif isinstance(pass_cache, dict):
+                pass_cache['entry'] = (cur_sig, pre_sliced_rows)
+
     per_row_outs = []
+    ts_is_batched = isinstance(timestep, torch.Tensor) and timestep.ndim >= 1 and timestep.shape[0] == batch_size
     for row in range(batch_size):
         x_row = x_in[row:row + 1].contiguous()
-        ts_row = timestep[row:row + 1].contiguous() if isinstance(timestep, torch.Tensor) and timestep.ndim >= 1 and timestep.shape[0] == batch_size else timestep
-        conds_row = []
-        for cond in conds:
-            if cond is None:
-                conds_row.append(None)
-                continue
-            sliced = []
-            for x in cond:
-                if '_batch_row' in x and x['_batch_row'] != row:
-                    continue
-                x_slice = {k: v for k, v in x.items() if k != '_batch_row'}
-                if '_batch_row' not in x and row > 0 and isinstance(x_slice.get('uuid'), uuid.UUID):
-                    x_slice['uuid'] = uuid.uuid5(x_slice['uuid'], f"row:{row}")
-                mc = dict(x['model_conds'])
-                for mk, mv in mc.items():
-                    if isinstance(mv, comfy.conds.CONDList):
-                        if any(isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in mv.cond):
-                            mc[mk] = mv._copy_with([
-                                t[row:row + 1].contiguous() if isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size else t
-                                for t in mv.cond
-                            ])
-                    elif isinstance(mv, comfy.conds.CONDRegular) and not isinstance(mv, comfy.conds.CONDConstant) and isinstance(mv.cond, torch.Tensor) and mv.cond.ndim >= 1 and mv.cond.shape[0] == batch_size:
-                        mc[mk] = mv._copy_with(mv.cond[row:row + 1].contiguous())
-                x_slice['model_conds'] = mc
-                for tk in ('cross_attn', 'pooled_output', 'mask'):
-                    if isinstance(x_slice.get(tk), torch.Tensor) and x_slice[tk].ndim >= 1 and x_slice[tk].shape[0] == batch_size:
-                        x_slice[tk] = x_slice[tk][row:row + 1].contiguous()
-                sliced.append(x_slice)
-            conds_row.append(sliced)
+        ts_row = timestep[row:row + 1].contiguous() if ts_is_batched else timestep
+        conds_row = [
+            None if c is None else [{**xs, 'model_conds': dict(xs['model_conds'])} for xs in c]
+            for c in pre_sliced_rows[row]
+        ]
         per_row_outs.append(executor(model, conds_row, x_row, ts_row, model_options))
 
     return [
@@ -469,7 +597,7 @@ def sample_native(unet, positive, negative, latent, *, seed, sampler, steps, sch
     if noise is None:
         noise = prepare_batch_noise(latent, seed, seeds, subseeds=subseeds, subseed_strength=subseed_strength)
     if sigmas is None:
-        sigmas = sampling_link.native_sigmas(unet.get_model_object("model_sampling"), scheduler, steps, denoise, sampler=sampler_name)
+        sigmas = sampling_link.pass_sigmas(unet, scheduler, steps, denoise, sampler_name, p=p, latent=latent)
 
     if guider is None:
         guider = comfy.samplers.CFGGuider(unet)
@@ -510,6 +638,11 @@ def sample_native(unet, positive, negative, latent, *, seed, sampler, steps, sch
         if interruptible and (shared.state.interrupted or shared.state.skipped):
             raise InterruptedException
 
+    tls = _get_pass_row_cache_local()
+    prev_row_cache = getattr(tls, "cache", None)
+    row_cache = RowCondsPassCache()
+    guider.model_options["_reforge_row_conds_cache"] = row_cache
+    tls.cache = row_cache
     try:
         with comfy_sde_noise(seeds):
             samples = guider.sample(noise, latent, sampler, sigmas, denoise_mask=denoise_mask, callback=step_callback, seed=seed)
@@ -523,6 +656,8 @@ def sample_native(unet, positive, negative, latent, *, seed, sampler, steps, sch
         else:
             samples = model.process_latent_out(last_x0)
     finally:
+        row_cache.entry = None
+        tls.cache = prev_row_cache
         dynamic_vram.after_stage()
     return samples.to(device=comfy.model_management.intermediate_device(), dtype=comfy.model_management.intermediate_dtype())
 
@@ -555,7 +690,7 @@ def sample_stages(stages, latent, *, seed, noise=None, denoise_mask=None, callba
 def sample_processing(p, mode):
     import torch
     import comfy.samplers
-    from modules import extra_networks, prompt_parser, sd_models, sd_samplers, sd_samplers_kdiffusion, sd_schedulers, shared
+    from modules import prompt_parser, sd_models, sd_samplers, sd_samplers_kdiffusion, sd_schedulers, shared
     from modules.processing import DecodedSamples
     from modules_forge import lora_hooks, sampling_link
 
@@ -598,20 +733,25 @@ def sample_processing(p, mode):
                         if label == p.sampler_name and isinstance(funcname, str)), p.sampler_name)
         scheduler = sd_schedulers.schedulers_map[p.scheduler].name
         scheduler = {"automatic": "normal", "ddim": "ddim_uniform"}.get(scheduler, scheduler)
-        sigmas = sampling_link.native_sigmas(unet.get_model_object("model_sampling"), scheduler, p.steps, denoise, sampler=sampler)
+        sigmas = sampling_link.pass_sigmas(unet, scheduler, p.steps, denoise, sampler, p=p, latent=latent)
         noise = None
     else:
         a1111 = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
         a1111.scheduler_name = p.scheduler
         noise = p.rng.next()
         sd_samplers_kdiffusion.sampling_prepare(unet, x=noise)
-        sigmas = a1111.get_sigmas(p, p.steps)
-        sampler = comfy.samplers.KSAMPLER(a1111.func, extra_options=a1111.initialize(p))
+        try:
+            sigmas = a1111.get_sigmas(p, p.steps)
+            sampler = comfy.samplers.KSAMPLER(a1111.func, extra_options=a1111.initialize(p))
+        except BaseException:
+            sd_samplers_kdiffusion.sampling_cleanup(unet)
+            raise
 
     from modules import sd_samplers_common
     ref_cfg, ref_sampler, ref_scheduler = sd_samplers_common.get_refiner_overrides(p)
     need_ckpt = p.refiner_checkpoint_info is not None and p.refiner_checkpoint_info != p.sd_model.sd_checkpoint_info
-    need_stage2 = (need_ckpt or ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p)
+    need_loras = bool(getattr(p, "_refiner_lora_rules", ()))
+    need_stage2 = (need_ckpt or need_loras or ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p)
 
     steps = len(sigmas) - 1
     switch = steps
@@ -631,14 +771,22 @@ def sample_processing(p, mode):
                 from modules_forge import args_parser, torch_compile
                 torch_compile.reconcile(p.sd_model, args_parser.args)
                 torch_compile.new_batch(p.sd_model)
-                if not p.disable_extra_networks:
-                    extra_networks.activate(p, p.extra_network_data)
+            if need_ckpt or need_loras:
+                from modules_forge import refiner_stage
+                refiner_stage.activate(p)
                 if mode == "nativo-ab":
                     p.setup_conds()
                 p.sd_model.forge_objects = p.sd_model.forge_objects_after_applying_lora.shallow_copy()
                 sampling_link.patch_unet(p, is_refiner=True, hooks=False)
 
             unet2 = p.sd_model.forge_objects.unet
+            entry = sd_schedulers.schedulers_map.get(ref_scheduler or p.scheduler)
+            if (
+                entry is not None
+                and entry.name == "flow_match"
+                and getattr(p, "sampler_noise_scheduler_override", None) is None
+            ):
+                sd_schedulers.require_flow_match_compatible(unet2.get_model_object("model_sampling"))
             cfg2 = ref_cfg if ref_cfg is not None else p.cfg_scale
             if mode == "nativo":
                 sampler2_name = (
@@ -655,7 +803,7 @@ def sample_processing(p, mode):
                 if ref_scheduler is not None:
                     sched2 = sd_schedulers.schedulers_map[ref_scheduler].name
                     sched2 = {"automatic": "normal", "ddim": "ddim_uniform"}.get(sched2, sched2)
-                    sigmas_alt = sampling_link.native_sigmas(unet2.get_model_object("model_sampling"), sched2, p.steps, denoise, sampler=sampler2_name)
+                    sigmas_alt = sampling_link.pass_sigmas(unet2, sched2, p.steps, denoise, sampler2_name, p=p, latent=latent)
                     sigmas2 = sd_samplers_common.align_refiner_sigmas(sigmas_alt[switch:], sigmas[switch])
                 else:
                     sigmas2 = sigmas[switch:]
@@ -754,16 +902,22 @@ def a1111_sampler_class():
                 if unet_opts is not None and mgpu_key in extra_args["model_options"]:
                     forwarded_mgpu[mgpu_key] = (mgpu_key in unet_opts, unet_opts.get(mgpu_key))
                     unet_opts[mgpu_key] = extra_args["model_options"][mgpu_key]
-            extra_ec = extra_args["model_options"].get("transformer_options", {}).get("easycache")
+            extra_to = extra_args["model_options"].get("transformer_options", {})
+            forwarded_caches = {}
+            cache_vals = {
+                ck: extra_to.get(ck)
+                for ck in ("easycache", "forecast_cache")
+                if extra_to.get(ck) is not None
+            }
             unet_to = (
                 unet_opts.setdefault("transformer_options", {})
-                if unet_opts is not None and extra_ec is not None
+                if unet_opts is not None and cache_vals
                 else (unet_opts.get("transformer_options") if unet_opts is not None else None)
             )
-            has_prev_ec = unet_to is not None and "easycache" in unet_to
-            prev_ec = unet_to.get("easycache") if unet_to is not None else None
-            if unet_to is not None and extra_ec is not None:
-                unet_to["easycache"] = extra_ec
+            if unet_to is not None and cache_vals:
+                for ck, cv in cache_vals.items():
+                    forwarded_caches[ck] = (ck in unet_to, unet_to.get(ck))
+                    unet_to[ck] = cv
             try:
                 self.result = s.func(model_wrap_cfg, noise, extra_args=s.sampler_extra_args, disable=disable_pbar, callback=s.callback_state, **self.kwargs)
             except RecursionError:
@@ -776,11 +930,12 @@ def a1111_sampler_class():
             except InterruptedException:
                 self.result = s.last_latent
             finally:
-                if unet_to is not None and extra_ec is not None:
-                    if has_prev_ec:
-                        unet_to["easycache"] = prev_ec
-                    else:
-                        unet_to.pop("easycache", None)
+                if unet_to is not None and forwarded_caches:
+                    for ck, (had_prev, prev_val) in forwarded_caches.items():
+                        if had_prev:
+                            unet_to[ck] = prev_val
+                        else:
+                            unet_to.pop(ck, None)
                 if unet_opts is not None:
                     for mgpu_key, (had_prev, prev_val) in forwarded_mgpu.items():
                         if had_prev:

@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from contextlib import nullcontext
 import html
 import json
 from typing import Optional
@@ -25,10 +26,21 @@ def to_ui_value(key, value):
 
 
 def from_ui_value(key, value):
+    if key == "refiner_lora_replacement":
+        from modules_forge.refiner_loras import parse_rules
+        try:
+            parse_rules(value)
+        except ValueError as exc:
+            raise gr.Error(f"Invalid Refiner LoRA rules. {exc}") from exc
     if key == "sd_text_encoder":
         from modules import sd_text_encoder
         previous = opts.data.get(key, opts.data_labels[key].default)
         return sd_text_encoder.from_ui_value(value, previous=previous)
+    if key in ("sdnq_group_size", "sdnq_hadamard_group_size") and isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
     return value
 
 
@@ -54,6 +66,11 @@ def _setting_snapshot(key):
     info = opts.data_labels[key]
     value = _setting_ui_value(key)
     raw_args = info.component_args() if callable(info.component_args) else info.component_args
+    if key == "video_profile":
+        from modules_forge import media
+
+        raw_args = {**raw_args, "visible": True if media.video_codec() == "h264" else "hidden",
+                    "interactive": media.video_crf() > 0}
     clean_args = {k: v for k, v in (raw_args or {}).items() if k not in {'precision'}}
     return value, raw_args, clean_args, (_clone_snapshot_data(value), _clone_snapshot_data(clean_args))
 
@@ -110,13 +127,11 @@ def create_setting_component(key, is_quicksettings=False):
         deferred_full_choices = True
 
     if info.refresh is not None:
-        if is_quicksettings:
+        # Keep each refresh button on the same line as its setting.
+        row_args = dict(elem_classes="quicksetting-with-refresh", variant="compact", equal_height=False) if is_quicksettings else {}
+        with FormRow(**row_args):
             res = comp(label=info.label, value=val, elem_id=elem_id, **(build_args or {}))
             ui_common.create_refresh_button(res, info.refresh, info.component_args, f"refresh_{key}")
-        else:
-            with FormRow():
-                res = comp(label=info.label, value=val, elem_id=elem_id, **(build_args or {}))
-                ui_common.create_refresh_button(res, info.refresh, info.component_args, f"refresh_{key}")
     else:
         res = comp(label=info.label, value=val, elem_id=elem_id, **(build_args or {}))
 
@@ -126,6 +141,31 @@ def create_setting_component(key, is_quicksettings=False):
     return res
 
 
+_SDNQ_WEIGHT_RELOAD_KEYS = (
+    "sdnq_weights_dtype",
+    "sdnq_quantized_matmul",
+    "sdnq_weights_dtype_te",
+    "sdnq_use_svd",
+    "sdnq_svd_rank",
+    "sdnq_svd_steps",
+    "sdnq_quantize_on_gpu",
+    "sdnq_group_size",
+    "sdnq_use_hadamard",
+    "sdnq_hadamard_group_size",
+    "sdnq_use_codebook",
+    "sdnq_use_dynamic_quantization",
+    "sdnq_dynamic_loss_threshold",
+    "sdnq_dequantize_fp32",
+    "sdnq_lora_mode",
+    "sdnq_modules_to_not_convert",
+    "sdnq_quantize_conv_layers",
+    "sdnq_quantize_embedding_layers",
+)
+_SDNQ_ATTN_RELOAD_KEYS = (
+    "sdnq_attn_dtype",
+    "sdnq_attn_smooth_k",
+    "sdnq_attn_hadamard",
+)
 _COALESCED_RELOAD_KEYS = (
     "sd_model_checkpoint",
     "sd_text_encoder",
@@ -133,8 +173,16 @@ _COALESCED_RELOAD_KEYS = (
     "sd_unet_dtype",
     "attention_kernel",
     "torch_compile",
+    *_SDNQ_WEIGHT_RELOAD_KEYS,
+    *_SDNQ_ATTN_RELOAD_KEYS,
 )
-_FULL_MODEL_RELOAD_KEYS = ("sd_unet_dtype", "sd_text_encoder_dtype", "attention_kernel")
+_FULL_MODEL_RELOAD_KEYS = (
+    "sd_unet_dtype",
+    "sd_text_encoder_dtype",
+    "attention_kernel",
+    *_SDNQ_WEIGHT_RELOAD_KEYS,
+    *_SDNQ_ATTN_RELOAD_KEYS,
+)
 
 
 class UiSettings:
@@ -155,6 +203,7 @@ class UiSettings:
     show_one_page = None
     search_input = None
     settings_tab = None
+    tab_layout = None
 
     def _current_model_state(self):
         m = sd_models.model_data.sd_model
@@ -168,6 +217,8 @@ class UiSettings:
             opts.data.get("sd_checkpoint_load_mode"),
             opts.data.get("sd_vae"),
             opts.data.get("sd_text_encoder"),
+            opts.data.get("sd_text_encoder_show_checkpoints", False),
+            opts.data.get("family_accordion_state", "Open"),
             getattr(m, "_te_fallback_notice", None),
             getattr(getattr(m, "forge_objects", None), "_vae_fallback_notice", None),
             opts.data.get("dit_checkpoints", opts.get_default("dit_checkpoints")),
@@ -183,7 +234,6 @@ class UiSettings:
         return str(self._model_rev)
 
     def run_settings(self, *args):
-        changed = []
         pending = []
 
         for key, value, comp in zip(opts.data_labels.keys(), args, self.components):
@@ -195,6 +245,21 @@ class UiSettings:
             if not option.do_not_save and opts.data.get(key, option.default) != value:
                 pending.append((key, value))
 
+        from modules.call_queue import manual_model_selection
+        with manual_model_selection(k for k, _ in pending):
+            return self._apply_settings(pending)
+
+    def _apply_settings(self, pending):
+        from modules_forge import flow_match
+
+        updates = dict(pending)
+        curves = flow_match.CURVES.values()
+        if any(key in updates for key in curves):
+            try:
+                flow_match.validate({key: updates.get(key, getattr(opts, key)) for key in curves})
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from exc
+        changed = []
         reload_pending = [(k, v) for k, v in pending if k in _COALESCED_RELOAD_KEYS]
         if len(reload_pending) <= 1:
             for key, value in pending:
@@ -215,11 +280,24 @@ class UiSettings:
                     changed.append(key)
 
             changed_reload = {k for k, _, _ in rollback}
+            def _is_active_full_reload_key(k):
+                if k in _SDNQ_WEIGHT_RELOAD_KEYS:
+                    return (
+                        getattr(opts, "sd_unet_dtype", "Automatic") == "sdnq"
+                        or getattr(opts, "sd_text_encoder_dtype", "Automatic") == "sdnq"
+                    )
+                if k in _SDNQ_ATTN_RELOAD_KEYS:
+                    return getattr(opts, "attention_kernel", "Automatic") == "sdnq"
+                return True
+
             callback_keys = []
             if "sd_model_checkpoint" in changed_reload:
                 callback_keys = ["sd_model_checkpoint"]
             else:
-                full_match = next((k for k in _FULL_MODEL_RELOAD_KEYS if k in changed_reload), None)
+                full_match = next(
+                    (k for k in _FULL_MODEL_RELOAD_KEYS if k in changed_reload and _is_active_full_reload_key(k)),
+                    None,
+                )
                 if full_match is not None:
                     callback_keys = [full_match]
                 else:
@@ -251,6 +329,11 @@ class UiSettings:
         return opts.dumpjson(include_comments=False), f'{len(changed)} settings changed{": " if changed else ""}{", ".join(changed)}.'
 
     def run_settings_single(self, value, key):
+        from modules.call_queue import manual_model_selection
+        with manual_model_selection((key,)):
+            return self._apply_setting_single(value, key)
+
+    def _apply_setting_single(self, value, key):
         raw_value = value
         value = from_ui_value(key, value)
 
@@ -316,7 +399,7 @@ class UiSettings:
             self.result = gr.HTML(elem_id="settings_result")
 
             self.quicksettings_names = opts.quicksettings_list
-            self.quicksettings_names = {x: i for i, x in enumerate(self.quicksettings_names) if x != 'quicksettings'}
+            self.quicksettings_names = {x: i for i, x in enumerate(self.quicksettings_names) if x not in ('quicksettings', 'reForge_preset')}
 
             self.quicksettings_list = []
 
@@ -354,10 +437,16 @@ class UiSettings:
 
                     if section_must_be_skipped:
                         self.components.append(dummy_component)
+                    elif k == "reForge_preset":
+                        # Applying Settings must never activate the preset being edited.
+                        gr.HTML('<div id="reforge_preset_settings_mount"></div>')
+                        self.components.append(dummy_component)
                     elif k in self.quicksettings_names and not shared.cmd_opts.freeze_settings:
                         self.quicksettings_list.append((i, k, item))
                         self.components.append(dummy_component)
                     else:
+                        if k == "ui_tab_order" and "hidden_tabs" not in self.quicksettings_names:
+                            self.tab_layout = gr.HTML(elem_id="reforge_tab_layout")
                         component = create_setting_component(k)
                         self.component_dict[k] = component
                         self.component_snapshots[k] = getattr(component, "_initial_setting_snapshot", None)
@@ -527,6 +616,10 @@ class UiSettings:
         self.interface = settings_interface
 
     def refresh_dynamic_components(self, keys=None):
+        if self.tab_layout is not None:
+            # Extension tabs are registered after Settings is built.
+            names = html.escape(json.dumps(shared.tab_names, ensure_ascii=False), quote=True)
+            self.tab_layout.value = f'<div class="tab-layout" data-tabs="{names}"></div>'
         if not self.component_dict:
             return
         if self.component_snapshots is None:
@@ -578,7 +671,12 @@ class UiSettings:
     def add_quicksettings(self):
         if self.component_snapshots is None:
             self.component_snapshots = {}
-        with gr.Row(elem_id="quicksettings", variant="compact") as quicksettings_row:
+        from modules_forge import user_presets
+
+        mode = opts.quicksettings_accordion
+        panel = gr.Accordion("Quicksettings", open=mode == "Opened", elem_id="quicksettings_panel") if mode in ("Opened", "Closed") else nullcontext()
+        with panel, gr.Row(elem_id="quicksettings", variant="compact") as quicksettings_row:
+            user_presets.create_quick_bar(with_editor=False)
             for _i, k, _item in sorted(self.quicksettings_list, key=lambda x: self.quicksettings_names.get(x[1], x[0])):
                 component = create_setting_component(k, is_quicksettings=True)
                 self.component_dict[k] = component
@@ -692,10 +790,18 @@ class UiSettings:
             submit_outputs = [self.text_settings, self.result, self.model_revision]
             if include_dirs_status:
                 submit_outputs.append(model_dirs_status_comp)
+            # The layout is a client-side draft. Use the existing two settings,
+            # including their normal Apply, freeze and reload semantics.
+            layout_js = None
+            if in_demo(self.tab_layout):
+                keys = list(opts.data_labels)
+                order_index, hidden_index = keys.index("ui_tab_order"), keys.index("hidden_tabs")
+                layout_js = f"(...args) => reforgeTabSettings(args, {order_index}, {hidden_index})"
             self.submit.click(
                 fn=_on_settings_submit,
                 inputs=self.components,
                 outputs=submit_outputs,
+                _js=layout_js,
             )
 
         model_refresh_keys = {
@@ -703,6 +809,7 @@ class UiSettings:
             "sd_checkpoint_load_mode",
             "sd_vae",
             "sd_text_encoder",
+            "sd_text_encoder_show_checkpoints",
             "dit_checkpoints",
             "attention_kernel",
             "family_accordion_state",
@@ -740,6 +847,20 @@ class UiSettings:
                         outputs=[component, self.text_settings],
                         show_progress=prog_mode,
                     )
+
+        video_codec = self.component_dict.get("video_codec")
+        video_crf = self.component_dict.get("video_crf")
+        video_profile = self.component_dict.get("video_profile")
+        if in_demo(video_codec) and in_demo(video_crf) and in_demo(video_profile):
+            gr.on(
+                triggers=[video_codec.change, video_crf.change],
+                fn=None,
+                inputs=[video_codec, video_crf],
+                outputs=[video_profile],
+                js='(codec, crf) => ({__type__: "update", visible: codec === "h264" ? true : "hidden", interactive: crf > 0})',
+                queue=False,
+                show_progress="hidden",
+            )
 
         ckpt_comp = self.component_dict.get('sd_model_checkpoint')
         if in_demo(ckpt_comp):
@@ -779,6 +900,15 @@ class UiSettings:
                 else:
                     values.append(gr.skip())
             return values[0] if len(values) == 1 else values
+
+        # If the UI was built during a stalled scan, populate an already open
+        # session from the recovered snapshot on focus, without any disk scan.
+        from modules import catalog_scan
+        if in_demo(ckpt_comp) and catalog_scan.recovery_pending("checkpoint"):
+            def sync_recovered_checkpoints(request: Optional[gr.Request]):
+                return _sync_keys(["sd_model_checkpoint"], request=request)
+
+            ckpt_comp.focus(fn=sync_recovered_checkpoints, inputs=[], outputs=[ckpt_comp], queue=False, show_progress=False)
 
         include_text_settings = in_demo(self.text_settings)
         quick_outputs = [self.component_dict[k] for k in quick_keys] + ([self.text_settings] if include_text_settings else [])

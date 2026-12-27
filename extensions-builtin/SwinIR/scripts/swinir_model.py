@@ -6,7 +6,6 @@ from PIL import Image
 
 from modules import devices, modelloader, script_callbacks, shared, upscaler_utils
 from modules.upscaler import Upscaler, UpscalerData
-from modules_forge.forge_util import prepare_free_memory
 
 SWINIR_MODEL_URL = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN.pth"
 
@@ -33,39 +32,40 @@ class UpscalerSwinIR(Upscaler):
             scalers.append(model_data)
         self.scalers = scalers
 
-    def do_upscale(self, img: Image.Image, model_file: str) -> Image.Image:
-        prepare_free_memory()
-
-        current_config = (model_file, shared.opts.SWIN_tile, bool(getattr(shared.opts, 'SWIN_torch_compile', False)))
+    def get_model(self, model_file: str):
+        current_config = (
+            model_file,
+            shared.opts.SWIN_tile,
+            bool(getattr(shared.opts, 'SWIN_torch_compile', False)),
+            bool(getattr(shared.opts, 'prefer_fp16_upscalers', False)),
+        )
 
         if self._cached_model_config == current_config:
-            model = self._cached_model
-        else:
-            self._cached_model = None
-            try:
-                model = self.load_model(model_file)
-            except Exception as e:
-                print(f"Failed loading SwinIR model {model_file}: {e}", file=sys.stderr)
-                return img
-            self._cached_model = model
-            self._cached_model_config = current_config
+            return self._cached_model
+        self._cached_model = None
+        model = self.load_model(model_file)
+        self._cached_model = model
+        self._cached_model_config = current_config
+        return model
 
-        with torch.inference_mode(False), torch.no_grad():
-            model.to(self._get_device())
+    def do_upscale(self, img: Image.Image, model_file: str) -> Image.Image:
+        device = self._get_device()
+        upscaler_utils.prepare_upscaler_memory(device)
+
         try:
-            img = upscaler_utils.upscale_2(
-                img,
-                model,
-                tile_size=shared.opts.SWIN_tile,
-                tile_overlap=shared.opts.SWIN_tile_overlap,
-                scale=model.scale,
-                desc="SwinIR",
-            )
-        finally:
-            with torch.inference_mode(False), torch.no_grad():
-                model.to(devices.cpu)
-            devices.torch_gc()
-        return img
+            model = self.get_model(model_file)
+        except Exception as e:
+            print(f"Failed loading SwinIR model {model_file}: {e}", file=sys.stderr)
+            return img
+
+        return upscaler_utils.upscale_with_offload(
+            model=model,
+            img=img,
+            device=device,
+            tile_size=shared.opts.SWIN_tile,
+            tile_overlap=shared.opts.SWIN_tile_overlap,
+            desc="SwinIR",
+        )
 
     def load_model(self, path, scale=4):
         if path.startswith("http"):
@@ -80,7 +80,7 @@ class UpscalerSwinIR(Upscaler):
         model_descriptor = modelloader.load_spandrel_model(
             filename,
             device=devices.cpu,
-            prefer_half=(devices.dtype == torch.float16),
+            prefer_half=bool(getattr(shared.opts, 'prefer_fp16_upscalers', False)),
             expected_architecture="SwinIR",
         )
         if getattr(shared.opts, 'SWIN_torch_compile', False):

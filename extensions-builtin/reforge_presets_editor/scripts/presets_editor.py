@@ -246,7 +246,18 @@ def _model_choices():
     ckpts = [""] + sd_models.checkpoint_tiles(use_short=shared.opts.sd_checkpoint_dropdown_use_short)
     tes = [""] + shared_items.sd_text_encoder_items()
     vaes = [""] + shared_items.sd_vae_items()
-    return ckpts, tes, vaes
+    return ckpts, shared_items.module_choices(tes), shared_items.module_choices(vaes)
+
+
+def _load_editor_form(preset):
+    """Refresh model choices while preserving custom and previously saved values."""
+    values = _dict_to_form(preset)
+    for index, choices in enumerate(_model_choices()):
+        value = values[index]
+        if value and not any(value == (c[1] if isinstance(c, tuple) else c) for c in choices):
+            choices.append((value, value) if choices and isinstance(choices[0], tuple) else value)
+        values[index] = gr.update(choices=choices, value=value)
+    return values
 
 
 class PresetsEditorUI:
@@ -279,16 +290,17 @@ class PresetsEditorUI:
     def build(self):
         ckpts, tes, vaes = _model_choices()
         sampler_choices = [""] + [x.name for x in sd_samplers.visible_samplers()]
-        scheduler_choices = [""] + [x.label for x in sd_schedulers.schedulers]
+        scheduler_choices = [""] + sd_schedulers.visible_scheduler_labels()
         upscaler_choices = ["", *shared.latent_upscale_modes, *[x.name for x in shared.sd_upscalers]]
         hr_sampler_choices = ["", "Use same sampler", *sd_samplers.visible_sampler_names()]
-        hr_scheduler_choices = ["", "Use same scheduler", *[x.label for x in sd_schedulers.schedulers]]
+        hr_scheduler_choices = ["", "Use same scheduler", *sd_schedulers.visible_scheduler_labels()]
         preset_choices = user_presets.list_preset_choices()
 
         with gr.Blocks(analytics_enabled=False) as interface:
             with gr.Group(elem_id="reforge_presets_editor"):
                 gr.Markdown(
                     "Create and manage custom presets stored in `presets.json` inside your data directory. "
+                    "Select a preset here to edit it. Click **Apply to UI** to activate it. "
                     "Leave any field blank (`Unchanged`) to avoid overriding it when applying a preset."
                 )
 
@@ -457,17 +469,19 @@ class PresetsEditorUI:
             ):
                 comp.do_not_save_to_config = True
 
+            self.baseline = gr.State(None)
+
             def _on_select(name):
                 try:
                     preset = user_presets.get_preset(name)
                 except (RuntimeError, OSError) as exc:
                     raise gr.Error(str(exc)) from exc
-                return _dict_to_form(preset)
+                return user_presets.draft_fields(name, preset, _load_editor_form(preset))
 
             self.select.change(
                 fn=_on_select,
                 inputs=[self.select],
-                outputs=[*self.form_fields, self.json_preview],
+                outputs=self.form_outputs(),
                 show_progress=False,
             )
 
@@ -520,7 +534,12 @@ class PresetsEditorUI:
         return interface
 
     def form_outputs(self):
-        return [*self.form_fields, self.json_preview]
+        return [*self.form_fields, self.json_preview, self.baseline]
+
+    def receive_save(self, saved, selected, baseline, target_name, *fields):
+        if (target_name or "").strip():
+            return gr.skip()
+        return user_presets.sync_draft(saved, selected, baseline, fields, lambda preset, _: _load_editor_form(preset))
 
     def form_updates_for(self, preset):
         return _dict_to_form(preset)
@@ -532,47 +551,41 @@ class PresetsEditorUI:
         """Wire cross-tab actions once demo Blocks are assembled."""
 
         def _refresh_all(selected_name):
-            ckpts, tes, vaes = _model_choices()
             try:
                 preset = user_presets.get_preset(selected_name)
             except (RuntimeError, OSError) as exc:
                 raise gr.Error(str(exc)) from exc
             return [
-                *refresh_dropdown_updates(),
-                gr.update(choices=ckpts),
-                gr.update(choices=tes),
-                gr.update(choices=vaes),
-                *_dict_to_form(preset),
+                *refresh_dropdown_updates(selected=selected_name),
+                *user_presets.draft_fields(selected_name, preset, _load_editor_form(preset)),
                 *[user_presets._format_status("Presets and model lists refreshed") for _ in status_targets],
             ]
 
         self.refresh_btn.click(
             fn=_refresh_all,
             inputs=[self.select],
-            outputs=[*sync_dropdowns, self.checkpoint_comp, self.te_comp, self.vae_comp, *self.form_outputs(), *status_targets],
+            outputs=[*sync_dropdowns, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
-        def _save(selected, target_name, *field_vals):
+        def _save(selected, baseline, target_name, *field_vals):
             name = (target_name or "").strip() or (selected or "").strip()
             if not name or name == user_presets.NONE_CHOICE:
                 raise gr.Error("Enter a preset name first.")
-            try:
-                existing = user_presets.get_preset(name) if name == (selected or "").strip() else None
-            except (RuntimeError, OSError) as exc:
-                raise gr.Error(str(exc)) from exc
+            same = name == (selected or "").strip()
+            existing = baseline[1] if same and baseline and baseline[0] == name else None
             data = _form_to_dict(*field_vals, existing=existing)
             try:
-                saved = user_presets.upsert_preset(name, data)
+                saved = user_presets.upsert_preset(name, data, expected=existing if same else user_presets._UNCHECKED)
             except (RuntimeError, OSError) as exc:
                 raise gr.Error(str(exc)) from exc
             msg = user_presets._format_status(f"Saved preset '{name}'")
-            return [*refresh_dropdown_updates(selected=name), "", *_dict_to_form(saved), *[msg for _ in status_targets]]
+            return [*refresh_dropdown_updates(selected=name), "", *user_presets.draft_fields(name, saved, _dict_to_form(saved)), *[msg for _ in status_targets]]
 
-        self.save_btn.click(
+        saved_event = self.save_btn.click(
             fn=_save,
-            inputs=[self.select, self.name_box, *self.form_fields],
-            outputs=[*sync_dropdowns, self.name_box, *self.form_fields, self.json_preview, *status_targets],
+            inputs=[self.select, self.baseline, self.name_box, *self.form_fields],
+            outputs=[*sync_dropdowns, self.name_box, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
@@ -592,12 +605,12 @@ class PresetsEditorUI:
             except (RuntimeError, OSError) as exc:
                 raise gr.Error(str(exc)) from exc
             msg = user_presets._format_status(f"Created preset '{name}'")
-            return [*refresh_dropdown_updates(selected=name), "", *_dict_to_form(saved), *[msg for _ in status_targets]]
+            return [*refresh_dropdown_updates(selected=name), "", *user_presets.draft_fields(name, saved, _dict_to_form(saved)), *[msg for _ in status_targets]]
 
         self.new_btn.click(
             fn=_new,
             inputs=[self.name_box, *self.form_fields],
-            outputs=[*sync_dropdowns, self.name_box, *self.form_fields, self.json_preview, *status_targets],
+            outputs=[*sync_dropdowns, self.name_box, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
@@ -625,12 +638,12 @@ class PresetsEditorUI:
             except (RuntimeError, OSError) as exc:
                 raise gr.Error(str(exc)) from exc
             msg = user_presets._format_status(f"Duplicated '{src}' to '{dst}'")
-            return [*refresh_dropdown_updates(selected=dst), "", *_dict_to_form(saved), *[msg for _ in status_targets]]
+            return [*refresh_dropdown_updates(selected=dst), "", *user_presets.draft_fields(dst, saved, _dict_to_form(saved)), *[msg for _ in status_targets]]
 
         self.dup_btn.click(
             fn=_duplicate,
             inputs=[self.select, self.name_box],
-            outputs=[*sync_dropdowns, self.name_box, *self.form_fields, self.json_preview, *status_targets],
+            outputs=[*sync_dropdowns, self.name_box, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
@@ -646,12 +659,12 @@ class PresetsEditorUI:
             except (KeyError, ValueError, RuntimeError, OSError) as exc:
                 raise gr.Error(str(exc)) from exc
             msg = user_presets._format_status(f"Renamed '{src}' to '{dst}'")
-            return [*refresh_dropdown_updates(selected=dst), "", *_dict_to_form(renamed), *[msg for _ in status_targets]]
+            return [*refresh_dropdown_updates(selected=dst), "", *user_presets.draft_fields(dst, renamed, _dict_to_form(renamed)), *[msg for _ in status_targets]]
 
         self.ren_btn.click(
             fn=_rename,
             inputs=[self.select, self.name_box],
-            outputs=[*sync_dropdowns, self.name_box, *self.form_fields, self.json_preview, *status_targets],
+            outputs=[*sync_dropdowns, self.name_box, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
@@ -666,12 +679,12 @@ class PresetsEditorUI:
             if not deleted:
                 raise gr.Error(f"Preset {name!r} does not exist.")
             msg = user_presets._format_status(f"Deleted preset '{name}'")
-            return [*refresh_dropdown_updates(selected=user_presets.NONE_CHOICE), *_dict_to_form(None), *[msg for _ in status_targets]]
+            return [*refresh_dropdown_updates(selected=user_presets.NONE_CHOICE), *_dict_to_form(None), None, *[msg for _ in status_targets]]
 
         self.del_btn.click(
             fn=_delete,
             inputs=[self.select],
-            outputs=[*sync_dropdowns, *self.form_fields, self.json_preview, *status_targets],
+            outputs=[*sync_dropdowns, *self.form_outputs(), *status_targets],
             show_progress=False,
         )
 
@@ -716,6 +729,8 @@ class PresetsEditorUI:
                     outputs=status_targets,
                     show_progress=False,
                 )
+
+        return saved_event
 
 
 def on_ui_tabs():

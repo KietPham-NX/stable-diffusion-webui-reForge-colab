@@ -357,6 +357,130 @@ def get_sigmas_karras_dynamic(n, sigma_min, sigma_max, device='cpu'):
         sigmas[i] = (max_inv_rho + ramp[i] * (min_inv_rho - max_inv_rho)) ** (math.cos(i*math.tau/n)*2+rho) 
     return torch.cat([sigmas, sigmas.new_zeros([1])])
 
+
+def flux2_scheduler(n, width=1024, height=1024, sigma_min=None, sigma_max=None, device='cpu'):
+    """Flux2Scheduler (ComfyUI nodes_flux / Forge Neo), on a fixed [1, 0] interval."""
+    if n < 1 or width <= 0 or height <= 0:
+        raise ValueError("Flux2 requires positive steps, width and height")
+
+    tokens = round(width * height / 256)
+    mu = 0.00016927 * tokens + 0.45666666
+    if tokens <= 4300:
+        mu_10 = 8.73809524e-05 * tokens + 1.89833333
+        slope = (mu - mu_10) / 190.0
+        mu = slope * n + (mu - 200.0 * slope)
+
+    t = torch.linspace(1, 0, n + 1, dtype=torch.float32, device='cpu')
+    # Use Neo's float32 arithmetic for ordinary sizes. Avoid inf/inf on
+    # very large canvases and underflow at extreme step counts.
+    if abs(mu) > 80:
+        sigmas = torch.sigmoid(torch.logit(t) + mu)
+    else:
+        shift = math.exp(mu)
+        sigmas = shift / (shift + (1 / t - 1))
+    return sigmas.to(device)
+
+
+FLOW_MATCH_FLAGS = (
+    "use_beta_sigmas",
+    "use_karras_sigmas",
+    "use_exponential_sigmas",
+    "use_dynamic_shifting",
+)
+
+
+def resolve_flow_match_options(p=None, *, hires=False):
+    """Use pass overrides before request settings and global defaults."""
+    layers = [(p, "hr_")] if hires or getattr(p, "is_hr_pass", False) else []
+    layers += [(p, ""), (getattr(shared, "opts", None), "")]
+    curves = FLOW_MATCH_FLAGS[:-1]
+    flags = {}
+    for options, prefix in layers:
+        for name in FLOW_MATCH_FLAGS:
+            if name in flags:
+                continue
+            value = getattr(options, prefix + name, None)
+            if value is None:
+                continue
+            if not isinstance(value, bool):
+                raise ValueError(f"FlowMatch requires a boolean value for {prefix}{name}")
+            flags[name] = value
+        if sum(flags.get(name, False) for name in curves) > 1:
+            raise ValueError("FlowMatch allows only one of Beta, Karras, or Exponential sigmas")
+        if any(flags.get(name, False) for name in curves):
+            for name in curves:
+                flags.setdefault(name, False)
+    return {name: flags.get(name, False) for name in FLOW_MATCH_FLAGS}
+
+
+def flow_match_compatible(model_sampling):
+    from comfy import model_sampling as sampling_types
+
+    # Class composition is used for both built-in predictors and Shift/Mu patches.
+    predictor = type(model_sampling)
+    if (
+        not isinstance(model_sampling, sampling_types.CONST)
+        or isinstance(model_sampling, sampling_types.ModelSamplingAV)
+        or predictor.noise_scaling is not sampling_types.CONST.noise_scaling
+    ):
+        return False
+    return any(
+        isinstance(model_sampling, standard) and predictor.sigma is standard.sigma
+        for standard in (sampling_types.ModelSamplingDiscreteFlow, sampling_types.ModelSamplingFlux)
+    )
+
+
+def require_flow_match_compatible(model_sampling):
+    if not flow_match_compatible(model_sampling):
+        raise ValueError("FlowMatch requires a standard discrete Flow or Flux model sampling predictor")
+
+
+def flow_match_scheduler(n, model_sampling, *, p=None, hires=False, device="cpu"):
+    """Reproduce Forge Neo's FlowMatchEulerDiscrete sigma schedule."""
+    if type(n) is not int or n < 1:
+        raise ValueError("FlowMatch requires a positive integer number of steps")
+    require_flow_match_compatible(model_sampling)
+
+    from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+
+    hires = hires or getattr(p, "is_hr_pass", False)
+    flags = resolve_flow_match_options(p, hires=hires)
+    # Neo passes the predictor's raw shift, including Flux's mu, and uses mu=0
+    # in Diffusers' dynamic mode. Leave the predictor and its table untouched.
+    shift = 1.0 if flags["use_dynamic_shifting"] else float(model_sampling.shift)
+    if not math.isfinite(shift) or shift <= 0:
+        raise ValueError("FlowMatch static shifting requires a finite positive model shift")
+
+    scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift, **flags)
+    scheduler.set_timesteps(n, device="cpu", mu=0.0)
+    sigmas = scheduler.sigmas
+    # Diffusers computes the unit endpoint in float32. Decimal shifts (e.g.
+    # 0.54) can land just outside [0, 1]. Keep strict validation of the grid.
+    if sigmas.shape == (n + 1,) and math.isclose(float(sigmas[0]), 1.0, abs_tol=1e-4):
+        sigmas[0] = 1.0
+    if (
+        sigmas.shape != (n + 1,)
+        or not torch.isfinite(sigmas).all()
+        or sigmas[0] != 1
+        or sigmas[-1] != 0
+        or not (sigmas[:-1] > sigmas[1:]).all()
+    ):
+        raise ValueError("FlowMatch must produce a finite, strictly descending sigma schedule from 1 to 0")
+    if p is not None:
+        from modules_forge.flow_match import record_flow_match_options
+
+        record_flow_match_options(p, flags, hires=hires)
+    return sigmas.to(device)
+
+
+def pass_size(p, hires=False):
+    if hires or getattr(p, 'is_hr_pass', False):
+        width, height = getattr(p, 'hr_upscale_to_x', None), getattr(p, 'hr_upscale_to_y', None)
+        if width and height:
+            return width, height
+    return p.width, p.height
+
+
 schedulers = [
     Scheduler('automatic', 'Automatic', None),
     Scheduler('karras', 'Karras', sampling.get_sigmas_karras, default_rho=7.0),
@@ -384,6 +508,20 @@ schedulers = [
     Scheduler('align_your_steps_GITS', 'Align Your Steps GITS', get_align_your_steps_sigmas_GITS),
     Scheduler('align_your_steps_11', 'Align Your Steps 11', ays_11_sigmas),
     Scheduler('align_your_steps_32', 'Align Your Steps 32', ays_32_sigmas),
+    Scheduler('flux2', 'Flux2', flux2_scheduler),
+    Scheduler('flow_match', 'FlowMatch', flow_match_scheduler, aliases=["FlowMatchEulerDiscrete"]),
 ]
 
 schedulers_map = {**{x.name: x for x in schedulers}, **{x.label: x for x in schedulers}}
+schedulers_map["FlowMatchEulerDiscrete"] = schedulers_map["flow_match"]
+
+
+def visible_scheduler_labels(labels=None, selected=None):
+    """Filter presentation only, preserving an active choice within the family's supported set."""
+    hidden = getattr(shared.opts, "hide_schedulers", None) or ()
+    if labels is None:
+        labels = [s.label for s in schedulers]
+    if not hidden:
+        return list(labels)
+    hidden = {schedulers_map[name].label if name in schedulers_map else name for name in hidden if isinstance(name, str)}
+    return [label for label in labels if label not in hidden or label in ("Automatic", "Use same scheduler", selected)]

@@ -404,7 +404,7 @@ def run_checks():
         return cfg, missing
 
     with mock.patch.dict(shared.opts.data, {
-        "quicksettings_list": ["sd_model_checkpoint", "sd_text_encoder", "sd_vae"],
+        "quicksettings_list": ["reForge_preset", "sd_model_checkpoint", "sd_text_encoder", "sd_vae"],
         "hidden_tabs": [],
     }):
         demo_full = ui.create_ui()
@@ -427,6 +427,35 @@ def run_checks():
     qb = user_presets.quickbar
     ed = user_presets.editor
     deps = cfg_full["dependencies"]
+    def layout_ids(node):
+        yield node["id"]
+        for child in node.get("children", []):
+            yield from layout_ids(child)
+
+    quicksettings = next(c for c in demo_full.blocks.values() if getattr(c, "elem_id", None) == "quicksettings")
+    checkpoint = next(c for c in demo_full.blocks.values() if getattr(c, "elem_id", None) == "setting_sd_model_checkpoint")
+    quick_layout = next(child for child in cfg_full["layout"]["children"] if child["id"] == quicksettings._id)
+    row_ids = list(layout_ids(quick_layout))
+    checks["Quicksettings starts with Preset and its gear, followed by checkpoint, with actions outside the row"] = (
+        row_ids.index(qb.row._id) < row_ids.index(qb.dropdown._id) < row_ids.index(qb.edit_btn._id) < row_ids.index(checkpoint._id)
+        and all(c._id not in row_ids for c in (qb.save_btn, qb.save_name, qb.apply_btn, qb.refresh_btn, qb.status, qb.inline_group))
+        and all(getattr(demo_full.blocks[cid], "elem_id", None) != "setting_reForge_preset" for cid in row_ids)
+        and qb.dropdown.label == "Preset" and qb.edit_btn.value == "⚙"
+        and qb.edit_btn.webui_tooltip and qb.dropdown.do_not_save_to_config
+        and sum(c.get("props", {}).get("elem_id") == "tab_presets" for c in cfg_full["components"]) == 1
+    )
+
+    def event_for(component, event):
+        return next(d for d in deps if (component._id, event) in map(tuple, d.get("targets", [])))
+
+    select_step1 = event_for(qb.dropdown, "input")
+    manager_select = event_for(ed.select, "change")
+    checks["Only user input on the quick selector applies a preset. Manager selection just loads fields"] = (
+        select_step1["inputs"] == [qb.dropdown._id]
+        and qb.dropdown._id in select_step1["outputs"]
+        and manager_select["outputs"] == [field._id for field in ed.form_outputs()]
+        and all(qb.dropdown._id not in d["outputs"] for d in deps if (qb.dropdown._id, "change") in map(tuple, d.get("targets", [])))
+    )
     apply_step1 = [d for d in deps if qb.apply_btn._id in [t[0] for t in d.get("targets", [])]]
     apply_step2 = [d for d in deps if apply_step1 and d.get("trigger_after") == apply_step1[0]["id"]]
     apply_step3 = [d for d in deps if apply_step2 and d.get("trigger_after") == apply_step2[0]["id"]]
@@ -434,7 +463,7 @@ def run_checks():
     ed_capture_t2i = [d for d in deps if ed.capture_t2i_btn._id in [t[0] for t in d.get("targets", [])]]
     ed_save_deps = [d for d in deps if ed.save_btn._id in [t[0] for t in d.get("targets", [])]]
 
-    checks["quickbar apply chain (3 steps) and save dependencies registered with valid Gradio 4 targets"] = (
+    checks["quickbar apply chain (3 steps) and save dependencies registered with valid Gradio targets"] = (
         len(apply_step1) == 1
         and len(apply_step2) == 1
         and len(apply_step3) == 1
@@ -459,6 +488,11 @@ def run_checks():
         n_cap = len(save_deps[0]["inputs"]) - 3
         res_save = fn_save("UiSaved", "None", "txt2img", *([None] * n_cap))
 
+        checks["Capture writes the draft without changing the active preset"] = (
+            shared.opts.reForge_preset == "QuickSteps" and qb.inline_select._id in save_deps[0]["inputs"]
+        )
+        fn_step1("UiSaved")
+
         fn_ed_cap = demo_full.fns[ed_capture_t2i[0]["id"]].fn
         res_ed_cap = fn_ed_cap(*([None] * len(ed_capture_t2i[0]["inputs"])))
 
@@ -466,7 +500,7 @@ def run_checks():
         ed_form_defaults = [""] * 12 + ["Unchanged"] + [""] * 10
         ed_form_defaults[5] = "32"
         ed_form_defaults[6] = "5.0"
-        res_ed_save = fn_ed_save("None", "EditorCreated", *ed_form_defaults)
+        res_ed_save = fn_ed_save("None", None, "EditorCreated", *ed_form_defaults)
 
         ed_new_deps = [d for d in deps if ed.new_btn._id in [t[0] for t in d.get("targets", [])]]
         ed_dup_deps = [d for d in deps if ed.dup_btn._id in [t[0] for t in d.get("targets", [])]]
@@ -495,6 +529,91 @@ def run_checks():
             and user_presets.get_preset("EditorRen") is None
         )
 
+        def output_for(dep, result, component):
+            return result[dep["outputs"].index(component._id)]
+
+        capture_values = [None] * n_cap
+        steps_id = user_presets.tabs["img2img"]["steps"]._id
+        capture_values[save_deps[0]["inputs"].index(steps_id) - 3] = 35
+        manager_before = demo_full.fns[manager_select["id"]].fn("UiSaved")
+        baseline = manager_before[-1]
+        updated = fn_save("", "UiSaved", "img2img", *capture_values)
+        snapshot = output_for(save_deps[0], updated, qb.baseline)
+        synced = ed.receive_save(snapshot, "UiSaved", baseline, "", *baseline[2])
+        dirty_fields = list(baseline[2])
+        dirty_fields[5] = "42"
+        untouched = ed.receive_save(snapshot, "UiSaved", baseline, "", *dirty_fields)
+        stale_blocked = False
+        try:
+            fn_ed_save("UiSaved", baseline, "", *dirty_fields)
+        except gr.Error as exc:
+            stale_blocked = "changed since" in str(exc)
+        checks["Capture syncs the clean manager, preserves an edited draft and blocks stale writes"] = (
+            synced[5] == "35" and synced[-1][1]["steps"] == 35 and untouched == gr.skip() and stale_blocked
+            and ed.receive_save(snapshot, "Another", baseline, "", *baseline[2]) == gr.skip()
+            and user_presets.get_preset("UiSaved")["steps"] == 35
+        )
+        invalid = fn_save("", "UiSaved", "settings", *([None] * n_cap))
+        refresh = event_for(qb.refresh_btn, "click")
+        refreshed = demo_full.fns[refresh["id"]].fn("UiSaved")
+        checks["Save current tab captures img2img, updates the open popup even on overwrite, and rejects non-generation tabs"] = (
+            user_presets.get_preset("UiSaved").get("steps") == 35
+            and output_for(save_deps[0], updated, qb.inline_fields[6]) == "35"
+            and "preset-status-error" in output_for(save_deps[0], invalid, qb.status)
+            and output_for(refresh, refreshed, qb.inline_fields[6]) == "35"
+            and qb.baseline._id in save_deps[0]["outputs"]
+        )
+
+        checks["Manager save, new, duplicate, rename and delete keep a different preset active"] = (
+            shared.opts.reForge_preset == "UiSaved"
+            and all(
+                output_for(dep, result, qb.dropdown)["value"] == "UiSaved" and output_for(dep, result, ed.select)["value"] == edited
+                for (dep,), result, edited in (
+                    (ed_save_deps, res_ed_save, "EditorCreated"), (ed_new_deps, res_ed_new, "EditorNew"),
+                    (ed_dup_deps, res_ed_dup, "EditorDup"), (ed_ren_deps, res_ed_ren, "EditorRen"),
+                    (ed_del_deps, res_ed_del, "None"),
+                )
+            )
+        )
+
+        from modules import shared_items
+        with mock.patch.object(shared_items, "sd_text_encoder_items", return_value=["Automatic", "new-encoder"]):
+            editor_form = demo_full.fns[manager_select["id"]].fn("EditorNew")
+            open_popup = event_for(qb.edit_btn, "click")
+            inline_form = demo_full.fns[open_popup["id"]].fn("UiSaved")
+        checks["Both editors refresh text encoder choices when opened or when selecting a preset"] = (
+            "new-encoder" in output_for(manager_select, editor_form, ed.te_comp)["choices"]
+            and "new-encoder" in output_for(open_popup, inline_form, qb.inline_fields[2])["choices"]
+            and shared.opts.reForge_preset == "UiSaved"
+        )
+
+        draft_change = event_for(qb.inline_select, "change")
+        draft_form = demo_full.fns[draft_change["id"]].fn("EditorNew")
+        save_draft = event_for(qb.inline_save_btn, "click")
+        values = [v.get("value") if isinstance(v, dict) and v.get("__type__") == "update" else v for v in draft_form[:-2]]
+        values[0], values[6] = "Edited", "31"
+        draft_saved = demo_full.fns[save_draft["id"]].fn("EditorNew", draft_form[-1], *values)
+        deleted_draft = event_for(qb.inline_delete_btn, "click")
+        draft_removed = demo_full.fns[deleted_draft["id"]].fn("Edited", "Edited")
+        checks["Gear and Settings share a separate preset selector. Save and Delete leave the active preset alone"] = (
+            shared.opts.reForge_preset == "UiSaved"
+            and save_draft["inputs"][0] == qb.inline_select._id
+            and "value" not in output_for(save_draft, draft_saved, qb.dropdown)
+            and output_for(save_draft, draft_saved, qb.inline_select)["value"] == "Edited"
+            and output_for(deleted_draft, draft_removed, qb.dropdown)["value"] == "UiSaved"
+            and user_presets.get_preset("Edited") is None
+            and user_presets.get_preset("EditorNew")["steps"] == 32
+        )
+        selected = demo_full.fns[select_step1["id"]].fn("EditorNew")
+        renamed = demo_full.fns[ed_ren_deps[0]["id"]].fn("EditorNew", "ActiveRenamed")
+        deleted = demo_full.fns[ed_del_deps[0]["id"]].fn("ActiveRenamed")
+        checks["Quick selection preserves the manager draft. Rename and delete of the active preset update the selector"] = (
+            output_for(select_step1, selected, qb.dropdown)["value"] == "EditorNew"
+            and "value" not in output_for(select_step1, selected, ed.select)
+            and output_for(ed_ren_deps[0], renamed, qb.dropdown)["value"] == "ActiveRenamed"
+            and output_for(ed_del_deps[0], deleted, qb.dropdown)["value"] == shared.opts.reForge_preset == "None"
+        )
+
     # Verify inline UI handlers catch RuntimeError from corrupt presets.json cleanly and show status
     inline_save_deps = [d for d in deps if qb.inline_save_btn._id in [t[0] for t in d.get("targets", [])]]
     inline_del_deps = [d for d in deps if qb.inline_delete_btn._id in [t[0] for t in d.get("targets", [])]]
@@ -508,7 +627,8 @@ def run_checks():
 
             in_save_inputs = [getattr(demo_full.blocks[cid], "value", "") for cid in inline_save_deps[0]["inputs"]]
             in_save_inputs[0] = "None"
-            in_save_inputs[1] = "InlineCorrupt"
+            in_save_inputs[1] = None
+            in_save_inputs[2] = "InlineCorrupt"
             res_in_save_err = demo_full.fns[inline_save_deps[0]["id"]].fn(*in_save_inputs)
 
             res_in_del_err = demo_full.fns[inline_del_deps[0]["id"]].fn("InlineCorrupt", "InlineCorrupt")
@@ -538,7 +658,7 @@ def run_checks():
             f.write("{corrupt editor")
         with mock.patch.object(user_presets, "presets_path", return_value=corrupt_ed_file):
             for label, call in (
-                ("save", lambda: demo_full.fns[ed_save_deps[0]["id"]].fn("None", "CorruptSave", *ed_form_defaults)),
+                ("save", lambda: demo_full.fns[ed_save_deps[0]["id"]].fn("None", None, "CorruptSave", *ed_form_defaults)),
                 ("new", lambda: demo_full.fns[ed_new_deps[0]["id"]].fn("CorruptNew", *ed_form_defaults)),
                 ("rename", lambda: demo_full.fns[ed_ren_deps[0]["id"]].fn("Anima", "Anima2")),
                 ("delete", lambda: demo_full.fns[ed_del_deps[0]["id"]].fn("Anima")),
@@ -562,7 +682,7 @@ def run_checks():
 
         with mock.patch.object(user_presets, "upsert_preset", side_effect=OSError("disk full")):
             try:
-                demo_full.fns[ed_save_deps[0]["id"]].fn("None", "IoErrSave", *ed_form_defaults)
+                demo_full.fns[ed_save_deps[0]["id"]].fn("None", None, "IoErrSave", *ed_form_defaults)
                 ed_corrupt_errs["save_oserror"] = ("none", "")
             except gr.Error as exc:
                 ed_corrupt_errs["save_oserror"] = ("gr.Error", exc.message)

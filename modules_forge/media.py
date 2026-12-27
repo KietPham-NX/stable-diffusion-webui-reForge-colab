@@ -3,9 +3,11 @@ import io
 import logging
 import math
 import os
+import shutil
 import tempfile
 import types
 from fractions import Fraction
+from functools import partial
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,21 @@ class MediaResult:
     sample_rate: int = None
     infotext: str = None
     path: str = None
+    container: str = None
+
+
+VIDEO_MIMES = {"mp4": "video/mp4", "mkv": "video/x-matroska"}
+VIDEO_CONTAINERS = tuple(VIDEO_MIMES)
+VIDEO_PRESETS = ("Automatic", "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow")
+VIDEO_PROFILES = ("Automatic", "baseline", "main", "high")
+
+
+def video_container(result=None):
+    from modules import shared
+
+    # API responses may be encoded after the request's overrides are restored.
+    selected = getattr(result, "container", None) or getattr(shared.opts, "video_container", "mp4")
+    return selected if selected in VIDEO_CONTAINERS else "mp4"
 
 
 def video_codec():
@@ -86,7 +103,10 @@ def _reset_buffer(file, pos):
 
 
 def mime(result):
-    return AUDIO_MIMES[audio_writer()[0]] if result.kind == 'audio' else 'video/mp4'
+    if result.kind == "audio":
+        return AUDIO_MIMES[audio_writer()[0]]
+    ext = os.path.splitext(result.path)[1].lower()[1:] if result.path else ""
+    return VIDEO_MIMES[ext if ext in VIDEO_MIMES else video_container(result)]
 
 
 def color(target):
@@ -107,13 +127,15 @@ def pcm(audio):
     return audio.float().cpu().contiguous().numpy()
 
 
-def _write_mp4(result, file, infotext, codec_name, crf):
+def _write_video(result, file, infotext, codec_name, crf, *, muxer):
     import av
     import numpy
 
     # VideoFromComponents.save_to of the pin with the CreateVideo and SaveVideo defaults: 8-bit yuv420p, sRGB, aac
-    options = {'movflags': 'use_metadata_tags+faststart' if isinstance(file, (str, os.PathLike)) else 'use_metadata_tags'}
-    with av.open(file, mode='w', format='mp4', options=options) as output:
+    options = {}
+    if muxer == 'mp4':
+        options['movflags'] = 'use_metadata_tags+faststart' if isinstance(file, (str, os.PathLike)) else 'use_metadata_tags'
+    with av.open(file, mode='w', format=muxer, options=options) as output:
         if infotext:
             output.metadata['comment'] = infotext
         frames = result.frames
@@ -121,12 +143,27 @@ def _write_mp4(result, file, infotext, codec_name, crf):
         video = output.add_stream(codec_name, rate=frame_rate)
         video.width, video.height = frames.shape[2], frames.shape[1]
         video.pix_fmt = 'yuv420p'
-        if codec_name in ('hevc', 'libx265'):
+        if muxer == 'mp4' and codec_name in ('hevc', 'libx265'):
             try:
                 video.codec_tag = 'hvc1'
             except Exception:
                 pass
-        video.options = {'crf': str(crf)}
+        from modules import shared
+
+        options = {'crf': str(crf)}
+        preset = getattr(shared.opts, "video_preset", "Automatic")
+        encoder = video.codec_context.name
+        if preset in VIDEO_PRESETS[1:] and encoder in ("libx264", "libx265"):
+            options["preset"] = preset
+        profile = getattr(shared.opts, "video_profile", "Automatic")
+        if encoder == "libx264" and crf > 0 and video_codec() == "h264" and profile in VIDEO_PROFILES[1:]:
+            options["profile"] = profile
+            # x264 profiles constrain tools. ultrafast disables the tools that signal Main and High.
+            if preset == "ultrafast" and profile == "main":
+                options["coder"] = "cabac"
+            elif preset == "ultrafast" and profile == "high":
+                options["8x8dct"] = "1"
+        video.options = options
         color(video.codec_context)
         audio = None
         if result.audio is not None:
@@ -147,7 +184,11 @@ def _write_mp4(result, file, infotext, codec_name, crf):
             output.mux(audio.encode(None))
 
 
-def mp4(result, file, infotext=None):
+_write_mp4 = partial(_write_video, muxer="mp4")
+_write_mkv = partial(_write_video, muxer="matroska")
+
+
+def _encode_video(result, file, infotext, writer):
     crf = video_crf()
     if video_codec() == 'h265':
         hevc = _pick_encoder('hevc', 'libx265')
@@ -156,12 +197,25 @@ def mp4(result, file, infotext=None):
         else:
             pos = _seek_pos(file)
             try:
-                _write_mp4(result, file, infotext, hevc, crf)
+                writer(result, file, infotext, hevc, crf)
                 return
             except Exception as err:
                 logger.warning("H.265/HEVC encoding failed (%s); falling back to h264.", err)
                 _reset_buffer(file, pos)
-    _write_mp4(result, file, infotext, 'h264', crf)
+    writer(result, file, infotext, 'h264', crf)
+
+
+def mp4(result, file, infotext=None):
+    _encode_video(result, file, infotext, _write_mp4)
+
+
+def mkv(result, file, infotext=None):
+    _encode_video(result, file, infotext, _write_mkv)
+
+
+def video_writer(result):
+    container = video_container(result)
+    return container, mkv if container == 'mkv' else mp4
 
 
 def flac(result, file, infotext=None):
@@ -269,16 +323,55 @@ def waveform_image(audio):
 
 def encode(result):
     buffer = io.BytesIO()
-    writer = audio_writer()[1] if result.kind == 'audio' else mp4
+    _, writer = audio_writer() if result.kind == 'audio' else video_writer(result)
     writer(result, buffer, result.infotext)
     return buffer.getvalue()
 
 
 def extension(result):
-    return f'.{audio_writer()[0]}' if result.kind == 'audio' else '.mp4'
+    return f'.{audio_writer()[0]}' if result.kind == 'audio' else f'.{video_container(result)}'
 
 
-def save(result, path):
+def _remove_frames(folder):
+    try:
+        shutil.rmtree(folder)
+    except OSError as err:
+        logger.warning("Could not remove incomplete video frames in '%s': %s", folder, err)
+
+
+def _save_video_frames(frames, video_path):
+    import numpy
+    from PIL import Image
+    from modules import model_dirs
+
+    parent = os.path.dirname(video_path) or '.'
+    parent = model_dirs.validate_output_dir(parent, label="video frames").normalized
+    count, height, width, channels = frames.shape
+    raw_bytes = height * (width * channels + 1)
+    # Allow for PNG scanlines, worst-case compression overhead and filesystem allocation.
+    # Leave a raw-video-sized allowance for the subsequent video write.
+    required = count * (2 * raw_bytes + raw_bytes // 100 + 8192)
+    free = shutil.disk_usage(parent).free
+    if free < required:
+        raise OSError(f"need about {required:,} bytes, only {free:,} bytes available")
+
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    stem_limit = max(0, model_dirs.safe_statvfs_namemax(parent) - 32)
+    while len(os.fsencode(stem)) > stem_limit:
+        stem = stem[:-1]
+    folder = tempfile.mkdtemp(prefix=f'{stem}.frames-', dir=parent)
+    digits = max(5, len(str(count - 1)))
+    try:
+        for i, frame in enumerate(frames):
+            with open(os.path.join(folder, f'{i:0{digits}d}.png'), 'xb') as file:
+                Image.fromarray(numpy.asarray(frame)).save(file, format='PNG', compress_level=1)
+    except BaseException:
+        _remove_frames(folder)
+        raise
+    return folder
+
+
+def save(result, path, *, sample=False):
     stem, _ = os.path.splitext(path)
     if result.kind == 'audio':
         fmt, writer = audio_writer()
@@ -291,8 +384,23 @@ def save(result, path):
             target = actual_path
         result.path = target
         return target
-    actual_path = f'{stem}.mp4'
-    mp4(result, actual_path, result.infotext)
+    container, writer = video_writer(result)
+    actual_path = f"{stem}.{container}"
+    frames_folder = None
+    if sample:
+        from modules import shared
+
+        if getattr(shared.opts, 'video_save_frames', False):
+            try:
+                frames_folder = _save_video_frames(result.frames, actual_path)
+            except (OSError, ValueError) as err:
+                logger.warning("Could not export video frames for '%s': %s", actual_path, err)
+    try:
+        writer(result, actual_path, result.infotext)
+    except BaseException:
+        if frames_folder is not None:
+            _remove_frames(frames_folder)
+        raise
     result.path = actual_path
     return actual_path
 
@@ -334,7 +442,7 @@ def next_sample_stem(p, image, seed, prompt, ext=''):
         file_decoration = f"-{file_decoration}"
 
     ext_norm = (f'.{ext}' if ext and not ext.startswith('.') else ext) or ''
-    exts = tuple(dict.fromkeys(e for e in ('.png', '.mp4', '.flac', '.wav', '.mp3', ext_norm) if e))
+    exts = tuple(dict.fromkeys(e for e in ('.png', '.mp4', '.mkv', '.flac', '.wav', '.mp3', ext_norm) if e))
     ext_len = max(4, len(ext_norm)) if ext_norm else max(4, *(len(e) for e in exts))
 
     if add_number:

@@ -102,10 +102,12 @@ RECIPES = {
     'slg': {'function': 'slg.skip_layer_guidance_dit_simple', 'applies_to': 'unet'},
     'easycache': {'function': 'easycache.easycache', 'applies_to': 'unet', 'value': 'reuse_threshold', 'infotext': 'Cache recipe', 'universal': True},
     'lazycache': {'function': 'easycache.lazycache', 'applies_to': 'unet', 'value': 'reuse_threshold', 'infotext': 'Cache recipe', 'universal': True},
+    'forecast_cache': {'function': 'easycache.forecast_cache', 'applies_to': 'unet', 'value': 'reuse_threshold', 'infotext': 'Cache recipe', 'universal': True},
     'edit': {'function': 'moss_image.text_encode_moss_image_edit', 'applies_to': 'encode', 'value': 'edit_format'},
     'reference_latent': {'function': 'edit_model.reference_latent', 'applies_to': 'cond'},
     'qwen_edit_plus': {'function': 'qwen.text_encode_qwen_image_edit_plus', 'applies_to': 'encode'},
     'qwen_edit': {'function': 'qwen.text_encode_qwen_image_edit', 'applies_to': 'encode'},
+    'qwen21_edit': {'function': 'qwen21.reference_encoder', 'host': True, 'applies_to': 'encode', 'prepare': True, 'value': 'resolution'},
     'style_ref': {
         'function': 'flux.flux_kontext_multi_reference_latent_method', 'applies_to': 'cond', 'value': 'reference_latents_method',
         'choices': {'reference_latents_method': ('offset', 'index', 'uxo/uno', 'index_timestep_zero', 'index_timestep_zero_isolated', 'index_timestep_zero_text_start')},
@@ -240,10 +242,10 @@ HINTS = {
         'label': 'Anima',
         'kind': 'image',
         'text_route': 'weighted',
-        'defaults': {'steps': 30, 'cfg': 4.0, 'sampler': 'euler', 'scheduler': 'simple'},
+        'defaults': {'steps': 30, 'cfg': 4.0, 'sampler': 'euler', 'scheduler': 'simple', 'recipes': {'reference_latent': {}}},
         'variants': {'turbo': {'match': 'turbo', 'defaults': {'steps': 8, 'cfg': 1.0}}},
         'roles': {'text_encoder': 'qwen_3_06b_base', 'vae': 'qwen_image_vae'},
-        'recipes': ('lllite', 'anima_qwen35'),
+        'recipes': ('lllite', 'anima_qwen35', 'reference_latent'),
         'compile_verified': True,
         'verified': False,
     },
@@ -256,8 +258,10 @@ HINTS = {
             'recipes': {'slg': {'double_layers': '', 'single_layers': '22', 'start_percent': 0.0, 'end_percent': 0.5}, 'edit': {'edit_format': 'Moss-Image-Edit'}},
         },
         'variants': {
-            'mosstard': {
-                'match': 'mosstard',
+            'Embeddings (artists)': {
+                'header_key': 'moss_engrams.weight',
+                'match_regex': r'mosstard|kromoss',
+                'aliases': ('mosstard',),
                 'defaults': {
                     'steps': 22, 'cfg': 3.2, 'sampler': 'euler', 'scheduler': 'simple', 'shift': 5.0,
                     'recipes': {'slg': None, 'edit': {'edit_format': 'Moss-Image-Edit'}},
@@ -365,9 +369,14 @@ HINTS = {
         'compile_verified': True,
         'verified': False,
     },
-    # Flux.2 Klein, no other hints (text encoder and VAE from Settings). Compile window e5-f5-flux2-emulate, mode default with
+    # Flux.2 Klein references (text encoder and VAE from Settings). Compile window e5-f5-flux2-emulate, mode default with
     # emulate_precision_casts: GGUF 41 dB, GGUF with LoRA 40 dB and bf16 above 41 dB against eager, the only family it helps
-    'Flux2': {'compile_verified': True, 'compile_emulate_precision_casts': True},
+    'Flux2': {
+        'defaults': {'recipes': {'reference_latent': {}}},
+        'recipes': ('reference_latent',),
+        'compile_verified': True,
+        'compile_emulate_precision_casts': True,
+    },
     # image families without a verification window: label, kind when the latent says video, the text encoder and VAE
     # files Automatic picks, and smoke_verified set by the W4-13a smoke window
     'ZImage': {'label': 'Z-Image', 'recipes': ('fun_control',), 'roles': {'text_encoder': 'qwen_3_4b', 'vae': 'ae'}, 'smoke_verified': True},
@@ -412,7 +421,7 @@ HINTS = {
         },
         'smoke_verified': True,
     },
-    'QwenImage21': {'label': 'Qwen-Image 2.1', 'recipes': ('qwen21_fun',), 'roles': {'text_encoder': 'qwen3vl_8b_fp8_scaled', 'vae': 'qwen_image_2.1_vae_bf16'}, 'smoke_verified': True},
+    'QwenImage21': {'label': 'Qwen-Image 2.1', 'recipes': ('qwen21_edit', 'qwen21_fun'), 'defaults': {'recipes': {'qwen21_edit': {}}}, 'roles': {'text_encoder': 'qwen3vl_8b_fp8_scaled', 'vae': 'qwen_image_2.1_vae_bf16'}, 'smoke_verified': True},
     'JoyImage': {'label': 'JoyImage Edit', 'kind': 'image', 'roles': {'text_encoder': 'qwen3vl_8b_joyimage_edit_int8_convrot', 'vae': 'wan_2.1_vae'}, 'smoke_verified': True},
     'Boogu': {'label': 'Boogu Image Edit', 'roles': {'text_encoder': 'qwen3vl_8b_fp8_scaled', 'vae': 'ae'}, 'smoke_verified': True},
     'MageFlow': {'label': 'Mage-Flow', 'roles': {'text_encoder': 'qwen3vl_4b_fp8_scaled', 'vae': 'mage_flow_vae_bf16'}, 'smoke_verified': True},

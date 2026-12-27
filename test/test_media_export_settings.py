@@ -30,7 +30,7 @@ def run_checks(data):
     import comfy.model_sampling
     import comfy.supported_models
     from PIL import Image
-    from modules import images, modelloader, processing, scripts, sd_models, shared, ui, ui_common, ui_media_tabs
+    from modules import images, modelloader, processing, scripts, sd_models, shared, ui, ui_common, ui_media_tabs, ui_settings
     from modules_forge import families, family_controls, media, video_upscale
 
     checks = {}
@@ -74,11 +74,71 @@ def run_checks(data):
             c.streams.audio[0].codec_context.name,
             c.metadata.get("comment"),
         )
+    with mock.patch.dict(shared.opts.data, video_codec="h264", video_crf=5, video_preset="ultrafast"):
+        fast = media.encode(av_res)
+    with av.open(io.BytesIO(fast), mode="r") as c:
+        checks["video encoding preset affects the bitstream and preserves the frames, audio and infotext"] = (
+            fast != h264_high and c.streams.video[0].codec_context.name == "h264"
+            and c.streams.video[0].frames == 6 and c.streams.audio[0].codec_context.name == "aac"
+            and c.metadata.get("comment") == text
+        )
     checks["video encoding: h264 uses video_crf and preserves video+audio+metadata"] = (
         h264_meta == ("h264", 6, "aac", text) and len(h264_high) > len(h264_low)
     )
 
-    with mock.patch.dict(shared.opts.data, {"video_codec": "h265", "video_crf": 24}):
+    with mock.patch.dict(shared.opts.data, video_container="mkv", video_profile="main", video_preset="ultrafast"):
+        for codec, expected in (("h264", "h264"), ("h265", "hevc")):
+            shared.opts.data["video_codec"] = codec
+            item = media.MediaResult("av", video, 24, audio, 44100, infotext=text)
+            path = media.save(item, os.path.join(data, f"clip.{codec}.png"))
+            with av.open(path) as c:
+                stream = c.streams.video[0]
+                checks[f"Matroska: {codec} encoding, AAC audio and embedded generation comment"] = (
+                    path.endswith(f".{codec}.mkv") and "matroska" in c.format.name
+                    and stream.name == expected and (codec != "h264" or stream.profile == "Main")
+                    and c.streams.audio[0].name == "aac" and c.metadata.get("COMMENT") == text
+                    and len(list(c.decode(stream))) == len(video)
+                )
+
+        def fail_hevc_mkv(result, file, info, codec, crf):
+            if codec == "hevc":
+                file.write(b"bad prefix")
+                raise RuntimeError("mock HEVC failure")
+            return real_write_mkv(result, file, info, codec, crf)
+
+        real_write_mkv = media._write_mkv
+        with mock.patch.object(media, "_pick_encoder", return_value="hevc"), mock.patch.object(media, "_write_mkv", side_effect=fail_hevc_mkv):
+            fallback = media.encode(av_res)
+        with av.open(io.BytesIO(fallback)) as c:
+            checks["HEVC failure retains MKV and retries from byte zero with H.264"] = (
+                fallback.startswith(bytes.fromhex("1a45dfa3")) and c.streams.video[0].name == "h264"
+                and c.metadata.get("COMMENT") == text
+            )
+    with mock.patch.dict(shared.opts.data, video_container="webm"):
+        checks["unsupported container in old config falls back to MP4"] = media.video_container() == "mp4"
+
+    profiles = {"baseline": "Constrained Baseline", "main": "Main", "high": "High"}
+    for preset in ("Automatic", "ultrafast"):
+        for profile, expected in profiles.items():
+            path = os.path.join(data, f"{preset}-{profile}.mp4")
+            with mock.patch.dict(shared.opts.data, video_codec="h264", video_crf=18, video_preset=preset, video_profile=profile):
+                media.save(av_res, path)
+            with av.open(path) as c:
+                stream = c.streams.video[0]
+                checks[f"H.264 {profile} with {preset} preset: actual profile, AAC, metadata and decodable frames"] = (
+                    stream.profile == expected and c.streams.audio[0].codec_context.name == "aac"
+                    and c.metadata.get("comment") == text and len(list(c.decode(stream))) == video.shape[0]
+                )
+
+    with mock.patch.dict(shared.opts.data, video_codec="h264", video_crf=0, video_profile="Automatic"):
+        lossless = media.encode(av_res)
+        with av.open(io.BytesIO(lossless)) as c:
+            checks["H.264 lossless retains the automatic profile"] = c.streams.video[0].profile == "High 4:4:4 Predictive"
+        for profile in profiles:
+            shared.opts.data["video_profile"] = profile
+            checks[f"H.264 lossless ignores {profile}"] = media.encode(av_res) == lossless
+
+    with mock.patch.dict(shared.opts.data, {"video_codec": "h265", "video_crf": 24, "video_profile": "baseline"}):
         h265_bytes = media.encode(av_res)
     with av.open(io.BytesIO(h265_bytes), mode="r") as c:
         h265_meta = (
@@ -98,12 +158,13 @@ def run_checks(data):
         and h265_rate == 44100
     )
 
-    with mock.patch.dict(shared.opts.data, {"video_codec": "h265", "video_crf": 20}):
+    with mock.patch.dict(shared.opts.data, {"video_codec": "h265", "video_crf": 20, "video_profile": "baseline"}):
         with mock.patch.object(av.codec, "codecs_available", {"h264", "aac", "flac"}), \
                 mock.patch.object(media.logger, "warning") as warn_unavail:
             fb_unavail = media.encode(av_res)
         with av.open(io.BytesIO(fb_unavail), mode="r") as c:
-            fb_unavail_codec = (c.streams.video[0].codec_context.name, c.streams.audio[0].codec_context.name)
+            stream = c.streams.video[0]
+            fb_unavail_codec = (stream.codec_context.name, stream.profile, c.streams.audio[0].codec_context.name)
 
         real_write_mp4 = media._write_mp4
 
@@ -123,7 +184,7 @@ def run_checks(data):
 
     checks["video fallback: unavailable or failing h265 logs warning and cleanly writes h264"] = (
         warn_unavail.called
-        and fb_unavail_codec == ("h264", "aac")
+        and fb_unavail_codec == ("h264", "High", "aac")
         and warn_err.called
         and fb_err_codec == ("h264", 6, "aac")
     )
@@ -241,7 +302,7 @@ def run_checks(data):
     os.makedirs(coll_dir, exist_ok=True)
     p_coll = types.SimpleNamespace(outpath_samples=coll_dir, batch_size=1, n_iter=1, iteration=0, batch_index=0, styles=[], sampler_name="Euler", scheduler="Simple", steps=20, cfg_scale=7.0, negative_prompt="", denoising_strength=None, user=None)
     with mock.patch.dict(shared.opts.data, {"save_to_dirs": False, "samples_filename_pattern": "[seed]-[prompt]", "save_images_add_number": True}):
-        for idx, ext in enumerate((".png", ".mp4", ".flac", ".wav", ".mp3", ".webm")):
+        for idx, ext in enumerate((".png", ".mp4", ".mkv", ".flac", ".wav", ".mp3", ".webm")):
             with open(os.path.join(coll_dir, f"{5 + idx:05}-7-cat{ext}"), "wb") as f:
                 f.write(b"x")
         with mock.patch.object(images, "get_next_sequence_number", return_value=5):
@@ -265,7 +326,7 @@ def run_checks(data):
         dir_created
         and stem1 == os.path.join(expected_dir, "00001-42")
         and stem4 == os.path.join(expected_dir, "00004-42")
-        and stem_coll == os.path.join(coll_dir, "00011-7-cat")
+        and stem_coll == os.path.join(coll_dir, "00012-7-cat")
         and dot_num == os.path.join(dots_dir, "00000-123-v1.5.beta")
         and dot_nonumber == os.path.join(dots_dir, "123-v1.5.beta")
         and saved_dot == os.path.join(dots_dir, "123-v1.5.beta.flac")
@@ -316,6 +377,24 @@ def run_checks(data):
         and p_aud_fb.outpath_samples == t2i_dir
         and p_vid_global.outpath_samples == shared_dir
     )
+
+    for tabname in ("txt2img", "video"):
+        for autoplay, loop in ((False, True), (True, False), (True, True)):
+            with mock.patch.dict(shared.opts.data, video_player_auto=autoplay, video_player_loop=loop), gr.Blocks():
+                panel = ui_common.create_output_panel(tabname, vid_dir, send_to=False)
+            checks[f"{tabname} video output: autoplay {autoplay}, loop {loop} and audio retained"] = (
+                panel.video.autoplay is autoplay and panel.video.loop is loop
+                and panel.video.include_audio and not panel.video.interactive
+            )
+
+    for codec, crf, visible, interactive in (("h264", 18, True, True), ("h264", 0, True, False), ("h265", 18, "hidden", True)):
+        with mock.patch.dict(shared.opts.data, video_codec=codec, video_crf=crf, video_profile="main"):
+            with gr.Blocks():
+                profile = ui_settings.create_setting_component("video_profile")
+        checks[f"profile setting with {codec} CRF {crf}: correct availability and saved selection retained"] = (
+            profile.visible == visible and profile.interactive is interactive and profile.value == "main"
+            and [value for _, value in profile.choices] == list(media.VIDEO_PROFILES)
+        )
 
     # 5. family_auto_apply_defaults
     by_name = {cls.__name__: cls for cls in comfy.supported_models.models}

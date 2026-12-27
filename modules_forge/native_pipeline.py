@@ -64,11 +64,30 @@ def samplers():
     return [x.name for x in sd_samplers.all_samplers if x.name not in timesteps and sampler_name(x.name) in sampling_host.native_sampler_names()]
 
 
-def schedulers():
+def flow_match_available(family):
+    from modules.sd_schedulers import flow_match_compatible
+    from modules_forge import family_controls
+
+    compatible = getattr(family, 'flow_match', None)
+    if compatible is not None:
+        return compatible
+    model_type = getattr(family, 'model_type', None)
+    if model_type is not None:
+        return model_type in ('FLOW', 'FLUX')
+    inferred = family_controls._infer_native_class_sampling(getattr(family, 'cls', None))
+    return inferred is None or flow_match_compatible(inferred)
+
+
+def schedulers(family=None):
     import comfy.samplers
     from modules import sd_schedulers
 
-    return [x.label for x in sd_schedulers.schedulers if scheduler_name(x.name) in comfy.samplers.SCHEDULER_HANDLERS]
+    # Flux2 depends on the pixel grid, which an audio-only request lacks.
+    spatial = getattr(family, 'kind', None) != 'audio'
+    flow_match = flow_match_available(family)
+    return [x.label for x in sd_schedulers.schedulers
+            if scheduler_name(x.name) in comfy.samplers.SCHEDULER_HANDLERS
+            or (x.name == 'flow_match' and flow_match) or (x.name == 'flux2' and spatial)]
 
 
 def check(family, sampler, scheduler):
@@ -77,7 +96,11 @@ def check(family, sampler, scheduler):
     if sampler not in samplers():
         raise ValueError(f'Sampler {sampler} is not available for {label(family)}: native sampling takes the ComfyUI samplers')
     known = sd_schedulers.schedulers_map.get(scheduler)
-    if known is None or known.label not in schedulers():
+    if known is None or known.label not in schedulers(family):
+        if known is not None and known.name == 'flux2':
+            raise ValueError(f'Schedule type Flux2 is not available for {label(family)}: it needs spatial dimensions')
+        if known is not None and known.name == 'flow_match':
+            raise ValueError(f'Schedule type FlowMatch is not available for {label(family)}: it requires a standard discrete Flow or Flux predictor')
         raise ValueError(f'Schedule type {scheduler} is not available for {label(family)}: native sampling takes the ComfyUI schedulers')
 
 
@@ -86,6 +109,12 @@ def resolution_mu(spec, width, height):
 
 
 _UNSET = object()
+_KLEIN_REFERENCE_MAX_SIDE = 4096
+_INIT_REFERENCE_OPTIONS = {
+    'QwenImage21': ('qwen21_do_reference', False, 'QwenImage21 input reference'),
+    'Krea2': ('krea2_do_reference', False, 'Krea 2 input reference'),
+    'MOSSImage': ('moss_do_reference', 'Disable', 'MOSS reference method'),
+}
 
 
 def shift(p, family, unet, variant=None, silent=False, silent_notices=False):
@@ -123,7 +152,174 @@ def shift(p, family, unet, variant=None, silent=False, silent_notices=False):
     return unet
 
 
-def conds(p, clip, prompt, negative, steps, variant=None, seed=None, on_seconds=None):
+from collections import OrderedDict
+import math
+import threading
+
+_NATIVE_COND_CACHE_MAX = 16
+_NATIVE_COND_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
+_NATIVE_COND_CACHE_LOCK = threading.Lock()
+_PREVIEW_FACTOR_CACHE: dict[tuple, tuple] = {}
+_PREVIEW_STREAMS: dict[int, object] = {}
+
+
+def clear_cond_cache():
+    with _NATIVE_COND_CACHE_LOCK:
+        _NATIVE_COND_CACHE.clear()
+    try:
+        from modules_forge import clip_cache
+        clip_cache.clear()
+    except Exception:
+        pass
+
+
+def _prompt_has_schedule(route: str, text: str) -> bool:
+    from modules import prompt_parser
+
+    if route != 'weighted' or not text or '[' not in text:
+        return False
+    try:
+        tree = prompt_parser.schedule_parser.parse(text)
+    except Exception:
+        return (
+            prompt_parser.get_learned_conditioning_prompt_schedules([text], 10) != [[[10, text]]]
+            or prompt_parser.get_learned_conditioning_prompt_schedules([text], 20) != [[[20, text]]]
+        )
+    return any(sub.data in ('scheduled', 'alternate') for sub in tree.iter_subtrees())
+
+
+def _clone_scheduled(scheduled):
+    return [
+        [
+            [(end, [[cond, dict(extra)] for cond, extra in entries]) for end, entries in part]
+            for part in branch
+        ]
+        for branch in scheduled
+    ]
+
+
+def _freeze_cache_value(val):
+    if isinstance(val, (str, int, float, bool, type(None), bytes)):
+        return val
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_cache_value(x) for x in val)
+    if isinstance(val, dict):
+        return tuple(sorted((str(k), _freeze_cache_value(v)) for k, v in val.items()))
+    if isinstance(val, (set, frozenset)):
+        return tuple(sorted(_freeze_cache_value(x) for x in val))
+    return repr(val)
+
+
+def _extra_network_signature(p):
+    is_hr = bool(getattr(p, 'is_hr_pass', False))
+    ref_active = bool(getattr(p, '_refiner_lora_active', False))
+    data = getattr(p, 'hr_extra_network_data', None) if is_hr else getattr(p, 'extra_network_data', None)
+    if not data and not ref_active:
+        return ()
+    sig = [('__refiner__', ref_active)]
+    for k in sorted((data or {}).keys()):
+        items = data[k] or ()
+        sig.append((
+            k,
+            tuple(
+                (
+                    _freeze_cache_value(getattr(it, 'positional', ())),
+                    _freeze_cache_value(getattr(it, 'named', None) or {}),
+                )
+                for it in items
+            ),
+        ))
+    return tuple(sig)
+
+
+def _edit_latents_equal(a, b) -> bool:
+    import torch
+
+    if not a and not b:
+        return True
+    if not a or not b or len(a) != len(b):
+        return False
+    for ta, tb in zip(a, b):
+        if ta is tb:
+            continue
+        if not (isinstance(ta, torch.Tensor) and isinstance(tb, torch.Tensor)):
+            return False
+        if ta.shape != tb.shape or ta.dtype != tb.dtype or ta.device != tb.device:
+            return False
+        if not bool(torch.equal(ta, tb)):
+            return False
+    return True
+
+
+def _can_skip_uncond_at_cfg1(p, family, cfg, unet=None, *, is_hr: bool = False) -> bool:
+    from modules import script_callbacks, scripts, sd_samplers_common
+
+    if cfg is None:
+        return False
+    try:
+        if not math.isclose(float(cfg), 1.0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if getattr(family, 'kind', None) != 'image':
+        return False
+    if getattr(family, 'guider', None) is not None:
+        return False
+    if active(p, family, 'guider') or active(p, family, 'cfg'):
+        return False
+    for name, _, _ in active(p, family, 'model'):
+        lname = str(name).lower()
+        if any(tok in lname for tok in ('pag', 'sag', 'slg', 'cfg', 'perp', 'guidance', 'freestyle', 'nag', 'apg')):
+            return False
+    ref_cfg, _, _ = sd_samplers_common.get_refiner_overrides(p)
+    if ref_cfg is not None and not math.isclose(float(ref_cfg), 1.0):
+        return False
+    if unet is None:
+        unet = getattr(getattr(getattr(p, 'sd_model', None), 'forge_objects', None), 'unet', None)
+    mopts = getattr(unet, 'model_options', None) if unet is not None else None
+    if isinstance(mopts, dict):
+        if mopts.get('disable_cfg1_optimization'):
+            return False
+        for key in ('sampler_cfg_function', 'sampler_pre_cfg_function', 'sampler_post_cfg_function', 'conditioning_modifiers'):
+            if mopts.get(key):
+                return False
+    cb_map = getattr(script_callbacks, 'callback_map', None) or {}
+    if cb_map.get('callbacks_cfg_denoiser') or cb_map.get('callbacks_after_cfg'):
+        return False
+    runner = getattr(p, 'scripts', None)
+    if runner is not None:
+        s_args = getattr(p, 'script_args', None) or ()
+        candidates = list(getattr(runner, 'alwayson_scripts', None) or ()) + list(getattr(runner, 'scripts', None) or ())
+        for sc in candidates:
+            cls_name = type(sc).__name__.lower()
+            mod_name = getattr(type(sc), '__module__', '').lower()
+            needs_guard = any(
+                tok in cls_name or tok in mod_name
+                for tok in ('cfg', 'guidance', 'pag', 'sag', 'slg', 'perp', 'reference', 'controlnet', 'mahiro', 'apg', 'nag', 'dynthres', 'classic_unet')
+            )
+            if not needs_guard:
+                fn = getattr(type(sc), 'process_before_every_sampling', None)
+                base_fn = getattr(scripts.Script, 'process_before_every_sampling', None)
+                needs_guard = fn is not None and fn is not base_fn
+            if not needs_guard:
+                continue
+            a_from = getattr(sc, 'args_from', None)
+            a_to = getattr(sc, 'args_to', None)
+            if isinstance(a_from, int) and isinstance(a_to, int) and a_from < a_to and s_args:
+                slice_args = s_args[a_from:a_to]
+                if any(
+                    (isinstance(v, bool) and v)
+                    or getattr(v, 'enabled', False)
+                    or (isinstance(v, dict) and v.get('enabled'))
+                    for v in slice_args
+                ):
+                    return False
+            elif a_from is None or a_to is None:
+                return False
+    return True
+
+
+def conds(p, clip, prompt, negative, steps, variant=None, seed=None, on_seconds=None, cfg=None, unet=None):
     from modules import shared
     from modules_forge import dynamic_vram, forge_memory, prompt_route
 
@@ -139,15 +335,92 @@ def conds(p, clip, prompt, negative, steps, variant=None, seed=None, on_seconds=
     if zero and negative.strip():
         notice(p, f'{label(family)} takes the zeroed prompt as its negative: the negative prompt is ignored')
         no_effect(p, 'Negative prompt')
-    encoder = references(p, family) or audio_encoder(p, family, variant, seed=seed, on_seconds=on_seconds)
+    edit_family = getattr(family, 'cls', None) in ('Flux2', 'Anima')
+    edit_latents = getattr(p, '_edit_reference_latents', None)
+    if edit_family and edit_latents is None:
+        edit_latents = edit_references(p, family, clip, init=getattr(p, 'init_latent', None))
+    encoder = None
+    if not edit_family:
+        encoder = _UNSET if getattr(p, 'is_hr_pass', False) else getattr(p, '_reference_encoder', _UNSET)
+        if encoder is _UNSET:
+            encoder = references(p, family)
+    encoder = encoder or audio_encoder(p, family, variant, seed=seed, on_seconds=on_seconds)
     vid_encoder = video(p, family)
+    img_rec = image_recipe(p, family)
     pos_dual, neg_dual = dual_encoder(p, family, getattr(p.sd_model, 'forge_objects', None), base_encoder=encoder)
+
+    skip_neg_cfg1 = (
+        not zero
+        and cfg is not None
+        and encoder is None
+        and vid_encoder is None
+        and img_rec is None
+        and neg_dual is None
+        and _can_skip_uncond_at_cfg1(p, family, cfg, unet=unet, is_hr=bool(getattr(p, 'is_hr_pass', False)))
+    )
+    use_zero_neg = zero or skip_neg_cfg1
+
+    can_cache = (
+        bool(getattr(shared.opts, 'persistent_cond_cache', True))
+        and family.kind == 'image'
+        and not edit_latents
+        and encoder is None
+        and vid_encoder is None
+        and img_rec is None
+        and pos_dual is None
+        and neg_dual is None
+        and on_seconds is None
+    )
+    cache_key = None
+    if can_cache:
+        has_sched = _prompt_has_schedule(route, prompt) or (not use_zero_neg and _prompt_has_schedule(route, negative))
+        clip_patcher = getattr(clip, 'patcher', None)
+        cache_key = (
+            id(clip),
+            getattr(p.sd_model, 'filename', None),
+            getattr(clip_patcher, 'patches_uuid', None),
+            getattr(p.sd_model, 'current_lora_hash', None),
+            id(getattr(clip, 'cond_stage_model', None)),
+            _extra_network_signature(p),
+            getattr(shared.opts, 'CLIP_stop_at_last_layers', 1),
+            getattr(shared.opts, 'emphasis', 'Original'),
+            getattr(shared.opts, 'use_old_emphasis_implementation', False),
+            getattr(family, 'cls', None),
+            variant,
+            route,
+            prompt,
+            None if use_zero_neg else negative,
+            steps if has_sched else None,
+            old if has_sched else None,
+        )
+        with _NATIVE_COND_CACHE_LOCK:
+            cached = _NATIVE_COND_CACHE.get(cache_key)
+            if cached is not None:
+                _NATIVE_COND_CACHE.move_to_end(cache_key)
+                scheduled = _clone_scheduled(cached)
+                if any(len(x) > 1 for x in scheduled[0] + scheduled[1]):
+                    p.extra_generation_params['Prompt editing'] = 'sigma'
+                return scheduled
+
     try:
         with forge_memory.match_inference_mode(clip):
-            positive = prompt_route.encode_prompt(clip, route, prompt, steps, old, pos_dual or vid_encoder or image_recipe(p, family) or encoder)
-            scheduled = [positive, [zeroed(positive, steps) if zero else prompt_route.encode_schedule(clip, route, negative, steps, old, neg_dual or encoder)]]
+            positive = prompt_route.encode_prompt(clip, route, prompt, steps, old, pos_dual or vid_encoder or img_rec or encoder)
+            scheduled = [positive, [zeroed(positive, steps) if use_zero_neg else prompt_route.encode_schedule(clip, route, negative, steps, old, neg_dual or encoder)]]
     finally:
         dynamic_vram.after_stage()
+    if edit_latents:
+        from node_helpers import conditioning_set_values
+
+        # Both CFG branches and every prompt schedule use the same ordered reference latents.
+        for part in scheduled[0] + scheduled[1]:
+            part[:] = [(end, conditioning_set_values(entries, {'reference_latents': edit_latents}, append=True))
+                       for end, entries in part]
+    if can_cache and cache_key is not None:
+        with _NATIVE_COND_CACHE_LOCK:
+            _NATIVE_COND_CACHE[cache_key] = _clone_scheduled(scheduled)
+            _NATIVE_COND_CACHE.move_to_end(cache_key)
+            while len(_NATIVE_COND_CACHE) > _NATIVE_COND_CACHE_MAX:
+                _NATIVE_COND_CACHE.popitem(last=False)
     if any(len(x) > 1 for x in scheduled[0] + scheduled[1]):
         p.extra_generation_params['Prompt editing'] = 'sigma'
     return scheduled
@@ -318,10 +591,16 @@ def encode(vae, pixels):
 
     if getattr(vae, 'first_stage_model', None) is not None:
         sd_vae.apply_vae_reflective_padding(vae)
-    pixels = pixels.movedim(1, -1).to(device='cpu', dtype=torch.float32).contiguous()
+    pixels_bhwc = pixels.movedim(1, -1)
+    if pixels_bhwc.device.type == 'cpu' and pixels_bhwc.dtype != torch.float32:
+        pixels_bhwc = pixels_bhwc.to(dtype=torch.float32)
+    pixels_bhwc = pixels_bhwc.contiguous()
+    can_batch = getattr(vae, 'latent_dim', None) == 2 or bool(getattr(vae, 'not_video', False))
     try:
         with forge_memory.match_inference_mode(vae):
-            return torch.cat([vae.encode(pixels[i:i + 1]) for i in range(pixels.shape[0])])
+            if not can_batch and pixels_bhwc.shape[0] > 1:
+                return torch.cat([vae.encode(pixels_bhwc[i:i + 1]) for i in range(pixels_bhwc.shape[0])])
+            return vae.encode(pixels_bhwc)
     finally:
         dynamic_vram.after_stage()
 
@@ -343,7 +622,24 @@ def init_latent(p, pixels, mask=None):
     tiling = bool(getattr(p, 'tiling', False)) and supports_tiling(p.sd_model.family, p.sd_model.forge_objects.unet)
     vae = apply_vae_tiling(p.sd_model.forge_objects.vae, tiling)
     latent = encode(vae, pixels)
-    if getattr(p.sd_model.family, 'cls', None) == 'FluxInpaint' and mask is not None:
+    p._klein_init_reference = None
+    p._init_reference = None
+    family = p.sd_model.family
+    if init_reference_option(family) not in (None, False, 'Disable'):
+        # Retain the first input before latent resizing or scripts can change the sampling latent.
+        first = pixels[:1].movedim(1, -1).to(device='cpu', dtype=torch.float32).clone()
+        p._init_reference = (first, latent[:1].clone())
+    if getattr(family, 'cls', None) == 'Flux2' and 'reference_latent' in family.recipes:
+        from modules import shared
+
+        args = chosen(p, family).get('reference_latent')
+        if args is not None and getattr(shared.opts, 'klein_do_reference', True) and edit_reference_family(family, p.sd_model.forge_objects.clip):
+            reference = klein_reference_pixels(pixels[:1], **args)
+            if reference.shape[-2:] != pixels.shape[-2:]:
+                p._klein_init_reference = encode(vae, reference)
+            elif p.resize_mode == 3:
+                p._klein_init_reference = latent[:1].clone()
+    if getattr(family, 'cls', None) == 'FluxInpaint' and mask is not None:
         mask_t = noise_mask(mask)
         mask_px = torch.nn.functional.interpolate(mask_t, size=(pixels.shape[2], pixels.shape[3]), mode='bilinear')
         x = (pixels.shape[2] // 8) * 8
@@ -372,8 +668,8 @@ def upscale(p, family, vae, latent, firstpass_image=None):
     import torch
     import comfy.utils
     from PIL import Image
-    from modules import images as image_utils
-    from modules.processing import opt_f
+    from modules import images as image_utils, shared
+    from modules.processing import opt_f, save_before_highres_fix
 
     multiple, ratio = family.size_multiple or 1, family.latent['spatial']
     width, height = (-(-side // multiple) * multiple for side in (p.hr_upscale_to_x, p.hr_upscale_to_y))
@@ -381,27 +677,62 @@ def upscale(p, family, vae, latent, firstpass_image=None):
         notice(p, f'{label(family)} uses sides that are multiples of {multiple}: the hires pass at {p.hr_upscale_to_x}x{p.hr_upscale_to_y} runs as {width}x{height}')
         p.hr_upscale_to_x, p.hr_upscale_to_y = width, height
     mode = p.latent_scale_mode
-    if mode is None:
-        if firstpass_image is not None:
-            src_images = [firstpass_image.convert('RGB')]
+    # A gallery upscale can pass an already encoded first image, even in latent mode.
+    save_first = (
+        shared.opts.save_images_before_highres_fix and family.kind == 'image'
+        and firstpass_image is None and getattr(p, 'firstpass_image', None) is None
+        and p.save_samples()
+    )
+    if mode is None and not save_first and firstpass_image is None:
+        from modules import upscaler_utils
+
+        exact_parity = bool(getattr(shared.opts, 'batch_seed_exact_parity', True))
+        decoded = _decode_rows(vae, latent, exact_parity=exact_parity)
+        rgb_t = images(p, decoded)
+        del decoded
+        use_tensor_path = rgb_t.device.type != 'cpu' or upscaler_utils.is_spandrel_tensor_upscaler(p.hr_upscaler)
+        upscaled_t = upscaler_utils.upscale_tensor_rgb(rgb_t, width, height, upscaler_name=p.hr_upscaler) if use_tensor_path else None
+        if upscaled_t is not None:
+            del rgb_t
+            latent = encode(vae, upscaled_t)
+            del upscaled_t
         else:
-            from modules import shared
-            exact_parity = bool(getattr(shared.opts, 'batch_seed_exact_parity', True))
-            decoded = (
-                torch.cat([decode(vae, latent[i:i + 1]) for i in range(latent.shape[0])], dim=0)
-                if exact_parity and not getattr(latent, 'is_nested', False) and latent.shape[0] > 1
-                else decode(vae, latent)
-            )
-            pixels = images(p, decoded).movedim(1, -1).cpu().numpy()
-            src_images = [Image.fromarray(numpy.clip(255. * x, 0, 255).astype(numpy.uint8)) for x in pixels]
-        resized = [image_utils.resize_image(0, x, width, height, upscaler_name=p.hr_upscaler) for x in src_images]
-        latent = encode(vae, torch.from_numpy(numpy.array([numpy.moveaxis(numpy.array(x.convert('RGB')).astype(numpy.float32) / 255.0, 2, 0) for x in resized])))
-    elif mode['antialias']:
-        flat = latent.squeeze(2) if latent.ndim == 5 else latent
-        flat = torch.nn.functional.interpolate(flat, size=(height // ratio, width // ratio), mode=mode['mode'], antialias=True)
-        latent = flat.unsqueeze(2) if latent.ndim == 5 else flat
+            pixels_u8 = rgb_t.mul(255.0).clamp_(0.0, 255.0).to(dtype=torch.uint8).movedim(1, -1).cpu().numpy()
+            del rgb_t
+            src_images = [Image.fromarray(x) for x in pixels_u8]
+            del pixels_u8
+            with upscaler_utils.upscaler_session():
+                resized = [image_utils.resize_image(0, x, width, height, upscaler_name=p.hr_upscaler) for x in src_images]
+            batch_u8 = numpy.stack([numpy.array(x if x.mode == 'RGB' else x.convert('RGB')) for x in resized], axis=0)
+            enc_dev = 'cpu' if getattr(getattr(vae, 'first_stage_model', None), 'comfy_has_chunked_io', False) else shared.device
+            batch_t = torch.from_numpy(batch_u8).to(device=enc_dev).permute(0, 3, 1, 2).float().div_(255.0)
+            latent = encode(vae, batch_t)
+            del batch_t, batch_u8
     else:
-        latent = comfy.utils.common_upscale(latent, width // ratio, height // ratio, mode['mode'], 'disabled')
+        if mode is None or save_first:
+            if firstpass_image is not None:
+                src_images = [firstpass_image.convert('RGB')]
+            else:
+                exact_parity = bool(getattr(shared.opts, 'batch_seed_exact_parity', True))
+                decoded = _decode_rows(vae, latent, exact_parity=exact_parity)
+                pixels = images(p, decoded).movedim(1, -1).cpu().numpy()
+                src_images = [Image.fromarray(numpy.clip(255. * x, 0, 255).astype(numpy.uint8)) for x in pixels]
+                del decoded, pixels
+            if save_first:
+                for i, image in enumerate(src_images):
+                    save_before_highres_fix(p, image, i, p.seeds[i], p.prompts[i])
+        if mode is None:
+            from modules import upscaler_utils
+
+            with upscaler_utils.upscaler_session():
+                resized = [image_utils.resize_image(0, x, width, height, upscaler_name=p.hr_upscaler) for x in src_images]
+            latent = encode(vae, torch.from_numpy(numpy.array([numpy.moveaxis(numpy.array(x.convert('RGB')).astype(numpy.float32) / 255.0, 2, 0) for x in resized])))
+        elif mode['antialias']:
+            flat = latent.squeeze(2) if latent.ndim == 5 else latent
+            flat = torch.nn.functional.interpolate(flat, size=(height // ratio, width // ratio), mode=mode['mode'], antialias=True)
+            latent = flat.unsqueeze(2) if latent.ndim == 5 else flat
+        else:
+            latent = comfy.utils.common_upscale(latent, width // ratio, height // ratio, mode['mode'], 'disabled')
     x, y = (t * opt_f // ratio for t in (p.truncate_x, p.truncate_y))
     return latent[..., y // 2:latent.shape[-2] - (y + 1) // 2, x // 2:latent.shape[-1] - (x + 1) // 2]
 
@@ -422,23 +753,62 @@ def decode_tiled(vae, latent, tile_size=512, overlap=64, temporal_size=64, tempo
     return vae.decode_tiled(latent, tile_x=tile_size // compression, tile_y=tile_size // compression, overlap=overlap // compression, tile_t=temporal_size, overlap_t=temporal_overlap)
 
 
-def decode(vae, samples, tiled=None):
+def _decode_impl(vae, samples, tiled=None, exact_parity=False):
+    import torch
     from modules import sd_vae
-    from modules_forge import dynamic_vram, forge_memory, vae_nan
+    from modules_forge import dynamic_vram, forge_memory, vae_nan, vae_strips
 
     if getattr(vae, 'first_stage_model', None) is not None:
         sd_vae.apply_vae_reflective_padding(vae)
     latent = samples.unbind()[0] if samples.is_nested else samples
+
+    def _decode_one(chunk):
+        if tiled is not None and chunk.ndim == 5 and chunk.shape[2] > 1:
+            return decode_tiled(vae, chunk, **tiled)
+        if forge_memory.VAE_ALWAYS_TILED and chunk.ndim == 4:
+            if vae_strips.strip_decode_mode() != "Disabled" and vae_strips.supports_strip_decode(vae):
+                return vae_strips.decode_with_strips_or_tiled(
+                    vae,
+                    chunk,
+                    tile_x=forge_memory.VAE_DECODE_TILE_SIZE_X,
+                    tile_y=forge_memory.VAE_DECODE_TILE_SIZE_Y,
+                )
+            return vae.decode_tiled(
+                chunk,
+                tile_x=forge_memory.VAE_DECODE_TILE_SIZE_X,
+                tile_y=forge_memory.VAE_DECODE_TILE_SIZE_Y,
+            )
+        return vae.decode(chunk)
+
     try:
-        decode_fn = (
-            (lambda: decode_tiled(vae, latent, **tiled))
-            if tiled is not None and latent.ndim == 5 and latent.shape[2] > 1
-            else (lambda: vae.decode(latent))
-        )
+        if exact_parity and not getattr(samples, 'is_nested', False) and latent.shape[0] > 1:
+            decode_fn = lambda: torch.cat([_decode_one(latent[i:i + 1]) for i in range(latent.shape[0])], dim=0)
+        else:
+            decode_fn = lambda: _decode_one(latent)
         with forge_memory.match_inference_mode(vae):
             return vae_nan.decode_with_nan_fallback(vae, decode_fn, label="vae")
     finally:
         dynamic_vram.after_stage()
+
+
+def decode(vae, samples, tiled=None):
+    return _decode_impl(vae, samples, tiled=tiled, exact_parity=False)
+
+
+_DEFAULT_DECODE = decode
+
+
+def _decode_rows(vae, samples, tiled=None, exact_parity=False):
+    import torch
+
+    if exact_parity and not getattr(samples, 'is_nested', False) and samples.shape[0] > 1:
+        if decode is _DEFAULT_DECODE:
+            return _decode_impl(vae, samples, tiled=tiled, exact_parity=True)
+        return torch.cat(
+            [decode(vae, samples[i:i + 1]) if tiled is None else decode(vae, samples[i:i + 1], tiled) for i in range(samples.shape[0])],
+            dim=0,
+        )
+    return decode(vae, samples) if tiled is None else decode(vae, samples, tiled)
 
 
 def decode_audio(p, family, objects, samples):
@@ -554,19 +924,60 @@ def media(p, index, infotext, saved=None):
         if index >= len(frames):
             return []
         track = sounds[index] if index < len(sounds) else None
-        result = media.MediaResult('video' if track is None else 'av', frames[index], fps(p), track, None if track is None else p.native_sample_rate, infotext=infotext)
+        result = media.MediaResult('video' if track is None else 'av', frames[index], fps(p), track, None if track is None else p.native_sample_rate,
+                                   infotext=infotext, container=media.video_container())
     elif index < len(sounds):
         result = media.MediaResult('audio', audio=sounds[index], sample_rate=p.native_sample_rate, infotext=infotext)
     else:
         return []
     if saved is not None:
-        media.save(result, os.path.splitext(saved)[0] + media.extension(result))
+        media.save(result, os.path.splitext(saved)[0] + media.extension(result), sample=True)
     elif not getattr(p, 'is_api', False):
         media.save(result, media.temp_file(result))
     return [result]
 
 
+def _get_preview_stream(device):
+    import torch
+
+    if getattr(device, 'type', None) != 'cuda' or not torch.cuda.is_available():
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _PREVIEW_STREAMS.get(idx)
+    if stream is None:
+        try:
+            stream = torch.cuda.Stream(device=device, priority=1)
+        except Exception:
+            stream = False
+        _PREVIEW_STREAMS[idx] = stream
+    return stream or None
+
+
+def _get_preview_factors(latent_format, device, dtype):
+    import torch
+
+    raw_factors = latent_format.latent_rgb_factors
+    raw_bias = latent_format.latent_rgb_factors_bias
+    key = (
+        type(latent_format),
+        tuple(tuple(row) for row in raw_factors),
+        None if raw_bias is None else tuple(raw_bias),
+        device,
+        dtype,
+    )
+    cached = _PREVIEW_FACTOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    factors = torch.tensor(raw_factors, dtype=dtype, device=device).transpose(0, 1).contiguous()
+    bias = None if raw_bias is None else torch.tensor(raw_bias, dtype=dtype, device=device)
+    if len(_PREVIEW_FACTOR_CACHE) >= 32:
+        _PREVIEW_FACTOR_CACHE.clear()
+    _PREVIEW_FACTOR_CACHE[key] = (factors, bias)
+    return factors, bias
+
+
 def preview_images(x0, latent_format):
+    import contextlib
     import torch
     from PIL import Image
 
@@ -577,10 +988,19 @@ def preview_images(x0, latent_format):
         x0 = x0[:, :, x0.shape[2] // 2]
     elif x0.ndim == 3:
         x0 = x0.unsqueeze(0)
-    factors = torch.tensor(latent_format.latent_rgb_factors, dtype=x0.dtype, device=x0.device).transpose(0, 1)
-    bias = None if latent_format.latent_rgb_factors_bias is None else torch.tensor(latent_format.latent_rgb_factors_bias, dtype=x0.dtype, device=x0.device)
-    rgb = torch.nn.functional.linear(x0.movedim(1, -1), factors, bias=bias)
-    arr = ((rgb + 1.0) / 2.0).clamp(0, 1).mul(0xFF).to('cpu', torch.uint8).numpy()
+
+    stream = _get_preview_stream(x0.device)
+    if stream is not None:
+        stream.wait_stream(torch.cuda.current_stream(x0.device))
+        x0.record_stream(stream)
+        ctx = torch.cuda.stream(stream)
+    else:
+        ctx = contextlib.nullcontext()
+
+    with ctx:
+        factors, bias = _get_preview_factors(latent_format, x0.device, x0.dtype)
+        rgb = torch.nn.functional.linear(x0.movedim(1, -1), factors, bias=bias)
+        arr = rgb.add(1.0).mul_(0.5).clamp_(0.0, 1.0).mul_(0xFF).to('cpu', torch.uint8).numpy()
     return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
 
@@ -590,6 +1010,7 @@ def preview_image(x0, latent_format):
 
 def live_preview(p, family, unet):
     from modules import errors, images as images_utils, shared
+    from modules.shared_state import live_preview_interval
 
     latent_format = unet.get_model_object('latent_format')
     if latent_format.latent_rgb_factors is None:
@@ -601,7 +1022,8 @@ def live_preview(p, family, unet):
         state, opts = shared.state, shared.opts
         if state.sampling_step < state.current_image_sampling_step:
             state.current_image_sampling_step = 0
-        if not shared.parallel_processing_allowed or not opts.live_previews_enable or opts.show_progress_every_n_steps == -1 or state.sampling_step - state.current_image_sampling_step < opts.show_progress_every_n_steps:
+        interval = live_preview_interval(state.sampling_steps)
+        if not shared.parallel_processing_allowed or not opts.live_previews_enable or interval == -1 or state.sampling_step - state.current_image_sampling_step < interval:
             return
         try:
             imgs = preview_images(x0, latent_format)
@@ -688,11 +1110,15 @@ def active(p, family, applies_to):
 def recipes(p, family, unet, silent=False):
     from modules_forge import easycache_option, family_hints
 
+    cache_names = easycache_option.CACHE_RECIPES
     selected = chosen(p, family)
-    if selected.get('easycache') is not None and selected.get('lazycache') is not None:
+    active_caches = [name for name in cache_names if selected.get(name) is not None]
+    if len(active_caches) > 1:
+        first_cache, skipped_caches = active_caches[0], active_caches[1:]
         if not silent:
-            notice(p, 'easycache and lazycache cannot run together: using easycache and skipping lazycache')
-        selected['lazycache'] = None
+            notice(p, f"{first_cache} and {', '.join(skipped_caches)} cannot run together: using {first_cache} and skipping {', '.join(skipped_caches)}")
+        for skipped_cache in skipped_caches:
+            selected[skipped_cache] = None
     for name, args in selected.items():
         if args is None:
             continue
@@ -706,8 +1132,8 @@ def recipes(p, family, unet, silent=False):
             if not silent and 'infotext' in spec:
                 p.extra_generation_params.update(recipe_infotext(spec, name, function, args))
     raw_recipes = getattr(p, 'recipes', None) or {}
-    cache_active = any(selected.get(name) is not None for name in ('easycache', 'lazycache'))
-    cache_disabled = any(name in raw_recipes for name in ('easycache', 'lazycache')) and getattr(p, 'easycache_mode', None) is None
+    cache_active = any(selected.get(name) is not None for name in cache_names)
+    cache_disabled = any(name in raw_recipes for name in cache_names) and getattr(p, 'easycache_mode', None) is None
     if not cache_active and not cache_disabled:
         unet = easycache_option.apply_option(p, unet)
     return unet
@@ -733,30 +1159,237 @@ def picture(x):
     return torch.cat([torch.from_numpy(numpy.array(i).astype(numpy.float32) / 255.0)[None,] for i in frames if i.size == frames[0].size])
 
 
-def references(p, family):
+def edit_reference_family(family, clip):
+    cls = getattr(family, 'cls', None)
+    if cls == 'Anima':
+        return True
+    if cls == 'Flux2':
+        from comfy.text_encoders.flux import KleinTokenizer
+
+        return isinstance(getattr(clip, 'tokenizer', None), KleinTokenizer)
+    return False
+
+
+def klein_reference_pixels(pixels, resolution=0, **extra):
+    import math
+    import torch.nn.functional as F
+
+    if extra:
+        raise ValueError(f"recipe reference_latent: unknown arguments {', '.join(extra)}")
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or not 0 <= resolution <= _KLEIN_REFERENCE_MAX_SIDE:
+        raise ValueError(f'recipe reference_latent: resolution must be an integer from 0 to {_KLEIN_REFERENCE_MAX_SIDE}')
+    height, width = pixels.shape[-2:]
+    area_scale = resolution / math.sqrt(height * width) if resolution else 1.0
+    scale = min(area_scale, _KLEIN_REFERENCE_MAX_SIDE / max(height, width))
+    size = tuple(max(16, round(side * scale / 16) * 16) for side in (height, width))
+    return pixels if size == (height, width) else F.interpolate(pixels, size=size, mode='area')
+
+
+def edit_references(p, family, clip, vae=None, size=None, init=None, hires=False):
+    import torch.nn.functional as F
+    from modules import shared
+
+    if 'reference_latent' not in (getattr(family, 'recipes', None) or ()):
+        return []
+    args = chosen(p, family).get('reference_latent')
+    images = getattr(p, 'reference_images', None) or []
+    if args is None:
+        return []
+    if not edit_reference_family(family, clip):
+        if images:
+            notice(p, f'{label(family)} takes reference images with a Klein text encoder: {len(images)} ignored')
+        return []
+
+    klein = family.cls == 'Flux2'
+    automatic = not hires and init is not None and getattr(shared.opts, 'klein_do_reference' if klein else 'anima_do_reference', klein)
+    if not klein and args and (automatic or images):
+        raise ValueError('recipe reference_latent: Anima uses the sampling size and takes no arguments')
+    latents = []
+    if automatic:
+        klein_init = getattr(p, '_klein_init_reference', None)
+        latents.append(klein_init if klein and klein_init is not None else init[:1])
+    if images:
+        if vae is None:
+            vae = p.sd_model.forge_objects.vae
+        if not klein and size is None:
+            ratio = family.latent['spatial']
+            size = (init.shape[-1] * ratio, init.shape[-2] * ratio) if init is not None else fit(p, family)[:2]
+        for index, image in enumerate(images):
+            pixels = read_input(f'reference_images[{index}]', picture, image)[:1].movedim(-1, 1)
+            if klein:
+                pixels = klein_reference_pixels(pixels, **args)
+            elif pixels.shape[-2:] != (size[1], size[0]):
+                pixels = F.interpolate(pixels, size=(size[1], size[0]), mode='area')
+            latents.append(encode(vae, pixels))
+
+    if latents:
+        p.extra_generation_params['Hires reference images' if hires else 'Reference images'] = len(latents)
+        if automatic:
+            p.extra_generation_params['Init image reference'] = True
+        if klein and args.get('resolution'):
+            p.extra_generation_params['Klein reference resolution'] = args['resolution']
+    return latents
+
+
+def patch_edit_model(p, family, unet):
+    if getattr(family, 'cls', None) == 'Anima' and getattr(p, '_edit_reference_latents', None):
+        from modules_forge import anima_edit
+
+        return anima_edit.patch(unet)
+    return unet
+
+
+def init_reference_option(family):
+    from modules import shared
+
+    option = _INIT_REFERENCE_OPTIONS.get(getattr(family, 'cls', None))
+    return None if option is None else getattr(shared.opts, option[0], option[1])
+
+
+def reference_vision(p, family):
+    from modules_forge import role_loader
+
+    role, encoder = role_loader.REFERENCE_ENCODERS[family.cls]
+    clip = getattr(p.sd_model.forge_objects, 'clip', None)
+    model = getattr(clip, 'cond_stage_model', None)
+    if model is None:
+        return
+    transformer = getattr(getattr(model, role, None), 'transformer', None)
+    if getattr(transformer, 'visual', None) is None or getattr(model, 'reforge_has_vision', None) is False:
+        raise ValueError(f'{label(family)} reference images require the {encoder} text encoder with vision weights.')
+
+
+class _ReferenceVAE:
+    """Share ordered VAE encodes across prompts that use the same edit recipe."""
+
+    def __init__(self, vae, latents, init, minimum_side):
+        self.vae = vae
+        self.latents = latents
+        self.init = init
+        self.minimum_side = minimum_side
+        self.index = 0
+
+    def encode(self, pixels):
+        self.index += 1
+        if self.index > len(self.latents):
+            if min(pixels.shape[1:3]) < self.minimum_side:
+                raise ValueError(f'reference image {self.index} is smaller than the VAE minimum side of {self.minimum_side} pixels')
+            # The edit recipe can resize inputs before calling the VAE.
+            if self.index == 1 and self.init is not None and pixels.shape == self.init[0].shape:
+                latent = self.init[1]
+            else:
+                latent = self.vae.encode(pixels)
+            self.latents.append(latent)
+        return self.latents[self.index - 1]
+
+
+def moss_edit_args(p, family, args, pixels, option):
+    import math
+    from modules_forge.comfy_recipes.moss_image import EDIT_FORMATS
+
+    if option != 'Disable' and (not isinstance(option, str) or option not in EDIT_FORMATS):
+        raise ValueError(f'{label(family)} reference method {option!r} must be Disable or one of {", ".join(EDIT_FORMATS)}')
+    explicit = (getattr(p, 'recipes', None) or {}).get('edit')
+    explicit_format = isinstance(explicit, str) or isinstance(explicit, dict) and 'edit_format' in explicit
+    if option != 'Disable' and not explicit_format:
+        args = dict(args, edit_format=option)
+    fmt = args.get('edit_format')
+    if not isinstance(fmt, str) or fmt not in EDIT_FORMATS:
+        raise ValueError(f'recipe edit: edit_format must be one of {", ".join(EDIT_FORMATS)}')
+    strength = args.get('image_strength', 1.0)
+    if type(strength) not in (float, int) or not math.isfinite(strength) or strength < 0:
+        raise ValueError('recipe edit: image_strength must be a finite non-negative number')
+    if EDIT_FORMATS[fmt][1] and strength > 0:
+        reference_vision(p, family)
+        for i, px in enumerate(pixels, 1):
+            h, w = px.shape[1:3]
+            if round(min(h, w) * min(1.0, 384 / math.sqrt(h * w))) < 1:
+                raise ValueError(f'{label(family)} reference image {i} has an aspect ratio too large for vision preprocessing')
+    return args
+
+
+def references(p, family, vae=None):
     import inspect
-    from modules_forge import prompt_route
+    from modules_forge import family_hints, prompt_route
 
     p._reference_pixels = None
     images = getattr(p, 'reference_images', None) or []
     encode, cond = active(p, family, 'encode')[:1], active(p, family, 'cond')
     takes_latent = any('latent' in inspect.signature(function).parameters for _, function, _ in cond)
-    if not images or not encode and not takes_latent:
+    cls = getattr(family, 'cls', None)
+    hires = getattr(p, 'is_hr_pass', False)
+    img2img = not hires and getattr(p, 'init_latent', None) is not None
+    option = init_reference_option(family)
+    init = getattr(p, '_init_reference', None) if img2img and encode and option not in (None, False, 'Disable') else None
+    settings = _INIT_REFERENCE_OPTIONS.get(cls)
+    if img2img and settings is not None:
+        p.extra_generation_params[settings[2]] = settings[1] if init is None else option
+    if (not images and init is None) or not encode and not takes_latent:
         taken = 'reference_images' in cond_inputs(p, family) or any('ref_images' in inspect.signature(function).parameters for _, function, _ in active(p, family, 'video')[:1])
         if images and not taken:
             notice(p, f'{label(family)} has no recipe that takes reference images: {len(images)} ignored')
         return None
     pixels = [read_input(f'reference_images[{i}]', picture, x) for i, x in enumerate(images)]
     p._reference_pixels = pixels
-    vae = p.sd_model.forge_objects.vae
-    if takes_latent and getattr(vae, 'first_stage_model', None) is not None:
+    if init is not None:
+        pixels = [init[0], *pixels]
+    if vae is None or init is None:
+        vae = p.sd_model.forge_objects.vae
+    name, function, args = encode[0] if encode else (None, None, None)
+    prepare = encode and family_hints.RECIPES[name].get('prepare')
+    moss_edit = cls == 'MOSSImage' and name == 'edit'
+    image_key = 'Hires reference images' if hires else 'Reference images'
+    optimized_edit = init is not None or moss_edit and option != 'Disable'
+    if moss_edit:
+        args = moss_edit_args(p, family, args, pixels, option)
+        fmt = args['edit_format']
+        p.extra_generation_params['MOSS edit format'] = fmt
+        p.extra_generation_params.setdefault('MOSS reference method', 'Disable')
+        if init is not None:
+            p.extra_generation_params['MOSS reference method'] = fmt
+        strength = args.get('image_strength', 1.0)
+        if strength != 1.0:
+            p.extra_generation_params['MOSS edit image strength'] = strength
+    elif name == 'qwen21_edit' or cls == 'Krea2' and name == 'qwen_edit_plus':
+        reference_vision(p, family)
+        if cls == 'Krea2':
+            if init is not None:
+                if len(pixels) > 3:
+                    raise ValueError('Krea 2 takes at most three reference images including the img2img input')
+                import math
+
+                for i, px in enumerate(pixels, 1):
+                    h, w = px.shape[1:3]
+                    resized = round(128 * min(h, w) / math.sqrt(h * w)) * 8
+                    if resized < family.latent['spatial']:
+                        raise ValueError(f'Krea 2 reference image {i} has an aspect ratio too large for VAE preprocessing')
+            method = next((a.get('reference_latents_method') for n, _, a in cond if n == 'style_ref'), None)
+            p.extra_generation_params['Krea 2 reference method'] = method or 'Disabled'
+    if (takes_latent or prepare or optimized_edit) and getattr(vae, 'first_stage_model', None) is not None:
         from modules import sd_vae
         sd_vae.apply_vae_reflective_padding(vae)
+    if moss_edit or prepare or init is not None or cls == 'Krea2' and name == 'qwen_edit_plus':
+        p.extra_generation_params[image_key] = len(pixels)
+    if init is not None:
+        p.extra_generation_params['Init image reference'] = True
+    if prepare:
+        inputs = dict(vae=vae, images=pixels)
+        if name == 'qwen21_edit':
+            from modules import shared
+            from modules_forge.qwen21 import reference_side_limit
+
+            limit = reference_side_limit(shared.opts.reference_max_side)
+            inputs.update(max_side=limit, init_latent=None if init is None else init[1])
+            if limit:
+                p.extra_generation_params['Reference max side'] = limit
+            p.extra_generation_params['QwenImage21 reference resolution'] = args.get('resolution', 1024)
+        return call(name, function, **keywords(name, inputs, args))
     latents = [{'samples': vae.encode(x)} for x in pixels] if takes_latent else []
+
+    encoded = []
 
     def encoder(clip, route, text):
         if encode:
-            name, function, args = encode[0]
             params = inspect.signature(function).parameters
             # an images dictionary, a single image like TextEncodeQwenImageEdit, or image1, image2... like TextEncodeQwenImageEditPlus
             if 'images' in params:
@@ -767,15 +1400,16 @@ def references(p, family):
                 given = {'image': pixels[0]}
             else:
                 given = {f'image{i + 1}': x for i, x in enumerate(pixels)}
-            out = call(name, function, clip, prompt_route.text(route, text), **keywords(name, dict(given, vae=vae), args))
+            ref_vae = _ReferenceVAE(vae, encoded, init, family.latent['spatial']) if optimized_edit else vae
+            out = call(name, function, clip, prompt_route.text(route, text), **keywords(name, dict(given, vae=ref_vae), args))
         else:
             out = prompt_route.encode(clip, route, text)
-        for name, function, args in cond:
-            if 'latent' not in inspect.signature(function).parameters:
-                out = call(name, function, out, **args)
+        for cond_name, cond_function, cond_args in cond:
+            if 'latent' not in inspect.signature(cond_function).parameters:
+                out = call(cond_name, cond_function, out, **cond_args)
                 continue
             for latent in latents:
-                out = call(name, function, out, latent, **args)
+                out = call(cond_name, cond_function, out, latent, **cond_args)
         return out
     return encoder
 
@@ -1031,6 +1665,34 @@ def pasted_recipes(params):
             found[name] = json.loads(params.get(f'{key} arguments') or '{}')
         except ValueError:
             found[name] = {}
+    if params.get('Family') == 'Flux2':
+        resolution = str(params.get('Klein reference resolution', ''))
+        if resolution.isascii() and resolution.isdecimal() and len(resolution) <= 4 and 0 < int(resolution) <= _KLEIN_REFERENCE_MAX_SIDE:
+            found['reference_latent'] = {'resolution': int(resolution)}
+    elif params.get('Family') == 'QwenImage21':
+        resolution = str(params.get('QwenImage21 reference resolution', ''))
+        if resolution.isascii() and resolution.isdecimal() and len(resolution) <= 4 and int(resolution) <= 4096 and int(resolution) % 32 == 0:
+            found['qwen21_edit'] = {'resolution': int(resolution)}
+    elif params.get('Family') == 'MOSSImage':
+        import math
+        from modules_forge.comfy_recipes.moss_image import EDIT_FORMATS
+
+        fmt = params.get('MOSS edit format')
+        if isinstance(fmt, str) and fmt in EDIT_FORMATS:
+            found['edit'] = {'edit_format': fmt}
+            try:
+                strength = float(params.get('MOSS edit image strength', 1.0))
+            except (ValueError, TypeError):
+                strength = 1.0
+            if math.isfinite(strength) and strength >= 0 and strength != 1.0:
+                found['edit']['image_strength'] = strength
+    elif params.get('Family') == 'Krea2':
+        method = params.get('Krea 2 reference method')
+        allowed = family_hints.RECIPES['style_ref']['choices']['reference_latents_method']
+        if method == 'Disabled':
+            found.update(qwen_edit_plus={}, style_ref=None)
+        elif method in allowed:
+            found.update(qwen_edit_plus={}, style_ref={'reference_latents_method': method})
     return found
 
 
@@ -1299,15 +1961,15 @@ def split_expert_sigmas(sigmas, boundary, split_mode='sigma'):
     return sigmas_high, sigmas_low, split_step
 
 
-def _propagate_script_patches(high_unet, low_unet, *, propagate_model_sampling=False):
+def _propagate_script_patches(high_unet, low_unet, *, propagate_model_sampling=False, same_checkpoint=False):
     import torch
     import comfy.utils
     from modules_forge import torch_compile
 
     if high_unet is None or low_unet is None or high_unet is low_unet:
         return
-    skip_wrappers = {torch_compile.COMPILE_KEY, 'easycache', 'lazycache'}
-    skip_transformer = {'optimized_attention_override', 'easycache', 'lazycache', 'seamless_tiling'}
+    skip_wrappers = {torch_compile.COMPILE_KEY, 'easycache', 'lazycache', 'forecast_cache'}
+    skip_transformer = {'optimized_attention_override', 'easycache', 'lazycache', 'forecast_cache', 'seamless_tiling'}
 
     def _copy_wrappers(src_map, dst_map):
         for w_type, w_entries in (src_map or {}).items():
@@ -1334,13 +1996,28 @@ def _propagate_script_patches(high_unet, low_unet, *, propagate_model_sampling=F
                 elif tk == 'patches' and isinstance(tv, dict):
                     low_patches = low_to.setdefault('patches', {})
                     for pk, pv in tv.items():
-                        low_patches[pk] = list(low_patches.get(pk, [])) + comfy.utils.deepcopy_list_dict(pv)
+                        installed = list(low_patches.get(pk, []))
+                        new_patches = (
+                            [patch for patch in pv if all(patch is not p for p in installed)]
+                            if same_checkpoint else pv
+                        )
+                        low_patches[pk] = installed + comfy.utils.deepcopy_list_dict(new_patches)
                 elif tk == 'patches_replace' and isinstance(tv, dict):
                     low_pr = low_to.setdefault('patches_replace', {})
                     for pk, pv in tv.items():
                         low_pr.setdefault(pk, {}).update(comfy.utils.deepcopy_list_dict(pv))
                 else:
                     low_to[tk] = comfy.utils.deepcopy_list_dict(tv)
+        elif same_checkpoint and k == 'registered_hooks':
+            continue
+        elif same_checkpoint and k == 'conditioning_modifiers':
+            from modules_forge import lora_hooks
+
+            dst_list = list(low_unet.model_options.get(k, []))
+            for fn in v:
+                if fn is not lora_hooks._a1111_conditioning_modifier and fn not in dst_list:
+                    dst_list.append(fn)
+            low_unet.model_options[k] = dst_list
         elif k in ('sampler_pre_cfg_function', 'sampler_post_cfg_function') and isinstance(v, list):
             dst_list = list(low_unet.model_options.get(k, []))
             for fn in v:
@@ -1356,12 +2033,16 @@ def _propagate_script_patches(high_unet, low_unet, *, propagate_model_sampling=F
         if not isinstance(c_entries, dict):
             continue
         for c_key, c_list in c_entries.items():
+            if same_checkpoint and c_key in skip_wrappers:
+                continue
             dst_list = low_unet.callbacks.setdefault(c_type, {}).setdefault(c_key, [])
             for cb in c_list:
                 if cb not in dst_list:
                     dst_list.append(cb)
 
     for ak, av in (getattr(high_unet, 'attachments', None) or {}).items():
+        if same_checkpoint and (ak in skip_wrappers or ak in low_unet.attachments):
+            continue
         low_unet.attachments[ak] = av.on_model_patcher_clone() if hasattr(av, 'on_model_patcher_clone') else av
 
     high_model = getattr(high_unet, 'model', None)
@@ -1446,9 +2127,10 @@ def sample_sigmas(p, family, unet, latent, steps, sampler, scheduler, denoise=1.
         name, function, args = found[0]
         takes = inspect.signature(function).parameters
         if 'steps' in takes or 'sigmas' in takes:
+            fix_steps = sampling_link.use_img2img_fix_steps(p=p, hires=hires)
             fixed = {}
             if 'steps' in takes:
-                fixed['steps'] = steps if denoise >= 1.0 or denoise <= 0.0 else max(steps, int(round(steps / denoise)))
+                fixed['steps'] = steps if denoise is None or denoise >= 1.0 or denoise <= 0.0 or not fix_steps else max(steps, int(round(steps / denoise)))
             if 'width' in takes:
                 spatial = (getattr(family, 'latent', None) or {}).get('spatial')
                 fixed['width'] = latent.shape[-1] * spatial if spatial and latent.ndim >= 4 else p.width
@@ -1458,12 +2140,39 @@ def sample_sigmas(p, family, unet, latent, steps, sampler, scheduler, denoise=1.
             if 'latent' in takes:
                 fixed['latent'] = latent
             sigmas = call(name, function, **keywords(name, fixed, args))
-            if denoise < 1.0 and 'steps' in takes and len(sigmas) > steps + 1:
-                sigmas = sigmas[-(steps + 1):]
+            if denoise is not None and 'steps' in takes:
+                if denoise <= 0.0:
+                    sigmas = sigmas[:0]
+                elif denoise < 1.0:
+                    if fix_steps:
+                        if len(sigmas) > steps + 1:
+                            sigmas = sigmas[-(steps + 1):]
+                    else:
+                        t_enc = int(min(denoise, 0.999) * steps)
+                        sigmas = sigmas[max(0, len(sigmas) - t_enc - 2):]
             if not hires:
                 p.extra_generation_params.update(recipe_infotext(family_hints.RECIPES[name], name, function, args))
             return sigmas
-    return sampling_link.native_sigmas(unet.get_model_object("model_sampling"), scheduler, steps, denoise, sampler=sampler)
+    return sampling_link.pass_sigmas(unet, scheduler, steps, denoise, sampler, p=p, latent=latent, family=family, hires=hires)
+
+
+def _has_refiner_loras(p, family):
+    return bool(getattr(p, '_refiner_lora_rules', ())) and family.kind == 'image' and getattr(family, 'stages', None) is None
+
+
+def _refiner_lora_unet(p, family, unet):
+    from modules_forge import refiner_stage
+
+    script_unet = p.sd_model.forge_objects.unet
+    refiner_stage.activate(p)
+    # The active object includes the refiner's hooks on top of the newly loaded weights.
+    refiner = p.sd_model.forge_objects.unet.clone()
+    _propagate_script_patches(script_unet, refiner, same_checkpoint=True)
+    model_sampling = unet.get_model_object('model_sampling')
+    if refiner.get_model_object('model_sampling') is not model_sampling:
+        refiner.add_object_patch('model_sampling', model_sampling)
+    tiling = bool(unet.model_options.get('transformer_options', {}).get('seamless_tiling'))
+    return patch_edit_model(p, family, apply_unet_tiling(recipes(p, family, refiner, silent=True), tiling))
 
 
 def sample(p, family, unet, scheduled, latent, steps, cfg, sampler, scheduler, denoise=1.0, noise=None, mask=None, rows=None, hires=False, temporal=None, dual=None):
@@ -1481,13 +2190,50 @@ def sample(p, family, unet, scheduled, latent, steps, cfg, sampler, scheduler, d
         prompt_route.set_ranges(x, sigmas)
     if dual is None:
         ref_cfg, ref_sampler, ref_scheduler = sd_samplers_common.get_refiner_overrides(p)
-        if (ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p) and len(sigmas) > 2:
+        ref_loras = _has_refiner_loras(p, family)
+        if (ref_loras or ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p) and len(sigmas) > 2:
             steps_n = len(sigmas) - 1
             switch_at = getattr(p, "refiner_switch_at", None)
             switch = next((i for i in range(steps_n) if switch_at is None or i / steps_n >= switch_at), steps_n)
             if switch < steps_n:
-                stages = []
                 cfg2 = ref_cfg if ref_cfg is not None else cfg
+                if ref_loras:
+                    import torch
+                    from modules_forge import refiner_stage
+
+                    def stages_with_loras():
+                        if switch > 0:
+                            unet1 = composable(p, family, unet, scheduled[0], cfg) if len(scheduled[0]) > 1 else unet
+                            pos1, neg1 = conditioned(p, family, *(prompt_route.flat(x) for x in scheduled))
+                            unet1, pos1, neg1 = controlled(p, unet1, pos1, neg1, rows, hires)
+                            yield sampling_host.Stage(unet1, pos1, neg1, cfg, sampler, sigmas[:switch + 1], None, guider(p, family, pos1, neg1, cfg))
+
+                        unet2 = _refiner_lora_unet(p, family, unet)
+                        sampler2 = sampler_name(ref_sampler) if ref_sampler is not None else sampler
+                        sigmas2 = sigmas[switch:]
+                        full_sigmas = sigmas
+                        if ref_scheduler is not None:
+                            sigmas_alt = sampling_link.pass_sigmas(unet2, scheduler_name(ref_scheduler), steps, denoise, sampler2, p=p, latent=latent, family=family, hires=hires)
+                            sigmas2 = sd_samplers_common.align_refiner_sigmas(sigmas_alt[switch:], sigmas[switch])
+                            full_sigmas = torch.cat((sigmas[:switch], sigmas2))
+
+                        row = rows[0] if rows is not None else 0
+                        prompts = (getattr(p, 'hr_prompts', None) or p.prompts) if hires else p.prompts
+                        negatives = (getattr(p, 'hr_negative_prompts', None) or p.negative_prompts) if hires else p.negative_prompts
+                        ref_scheduled = conds(p, p.sd_model.forge_objects.clip, prompts[row], negatives[row], steps, seed=seed0)
+                        for part in ref_scheduled[0] + ref_scheduled[1]:
+                            prompt_route.set_ranges(part, full_sigmas)
+                        if len(ref_scheduled[0]) > 1:
+                            unet2 = composable(p, family, unet2, ref_scheduled[0], cfg2)
+                        pos2, neg2 = conditioned(p, family, *(prompt_route.flat(x) for x in ref_scheduled))
+                        unet2, pos2, neg2 = controlled(p, unet2, pos2, neg2, rows, hires)
+                        sd_samplers_common.record_refiner_params(p, switch_at=switch_at, cfg=ref_cfg, sampler=ref_sampler, scheduler=ref_scheduler)
+                        yield sampling_host.Stage(unet2, pos2, neg2, cfg2, sampler2, sigmas2, None, guider(p, family, pos2, neg2, cfg2))
+
+                    with refiner_stage.sampling_pass(p):
+                        return sampling_host.sample_stages(stages_with_loras(), latent, seed=seed0, seeds=row_seeds, subseeds=row_subseeds, subseed_strength=sub_strength, noise=noise, denoise_mask=mask, preview=live_preview(p, family, unet), p=p)
+
+                stages = []
                 if len(scheduled[0]) > 1:
                     unet1 = composable(p, family, unet, scheduled[0], cfg)
                     unet2 = composable(p, family, unet, scheduled[0], cfg2) if cfg2 != cfg else unet1
@@ -1499,7 +2245,7 @@ def sample(p, family, unet, scheduled, latent, steps, cfg, sampler, scheduler, d
                     stages.append(sampling_host.Stage(unet1, pos1, neg1, cfg, sampler, sigmas[:switch + 1], None, guider(p, family, pos1, neg1, cfg)))
                 sampler2 = sampler_name(ref_sampler) if ref_sampler is not None else sampler
                 if ref_scheduler is not None:
-                    sigmas_alt = sampling_link.native_sigmas(unet2.get_model_object("model_sampling"), scheduler_name(ref_scheduler), steps, denoise, sampler=sampler2)
+                    sigmas_alt = sampling_link.pass_sigmas(unet2, scheduler_name(ref_scheduler), steps, denoise, sampler2, p=p, latent=latent, family=family, hires=hires)
                     sigmas2 = sd_samplers_common.align_refiner_sigmas(sigmas_alt[switch:], sigmas[switch])
                 else:
                     sigmas2 = sigmas[switch:]
@@ -1692,7 +2438,7 @@ def _can_parallel_batch(p, family, unet, groups, scheduled, latent, mask, dual, 
     if multigpu.cfg_split_max_gpus(p) > 1 and getattr(getattr(unet, 'load_device', None), 'type', None) != 'cpu':
         return False
     ref_cfg, ref_sampler, ref_scheduler = sd_samplers_common.get_refiner_overrides(p)
-    if (ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p):
+    if (_has_refiner_loras(p, family) or ref_cfg is not None or ref_sampler is not None or ref_scheduler is not None) and sd_samplers_common.refiner_allowed_for_pass(p):
         return False
     return all(len(s[0]) == 1 and len(s[1]) == 1 for s in scheduled)
 
@@ -1728,7 +2474,9 @@ def sample_parallel_batch(p, family, unet, groups, scheduled, latent, steps, cfg
 
 def passes(p, family, unet, latent, groups, scheduled, steps, cfg, sampler, scheduler, denoise=1.0, mask=None, hires=False, temporal=None, dual=None):
     import torch
+    from modules import shared
 
+    unet = patch_edit_model(p, family, unet)
     if len(groups) == 1:
         return sample(p, family, unet, scheduled[0], latent, steps, cfg, sampler, scheduler, denoise, mask=mask, hires=hires, temporal=temporal, dual=dual)
     if _can_parallel_batch(p, family, unet, groups, scheduled, latent, mask, dual, hires):
@@ -1736,9 +2484,12 @@ def passes(p, family, unet, latent, groups, scheduled, steps, cfg, sampler, sche
         if parallel_out is not None:
             return parallel_out
     out = []
+    gallery_hires = hires and getattr(p, 'firstpass_image', None) is not None
     for group, part in zip(groups, scheduled):
         sub, noise = sub_batch(p, unet, latent, group, temporal)
         out.append(sample(p, family, unet, part, sub, steps, cfg, sampler, scheduler, denoise, noise, mask, group, hires, dual=dual))
+        if gallery_hires and shared.state.interrupted:
+            break
     return torch.cat(out)
 
 
@@ -1753,16 +2504,22 @@ def _apply_shift_value(target_unet, value, width, height, base_ms):
     return model_advanced.model_sampling_sd3(target_unet, value, multiplier=getattr(base_ms, 'multiplier', 1000))
 
 
-def hires(p, family, unet, objects, latent, variant=None, dual=None, firstpass_image=None, skip_nextjob=False, vae=None, base_ms=None):
+def hires(p, family, unet, objects, latent, variant=None, dual=None, firstpass_image=None, skip_nextjob=False, vae=None, base_ms=None, base_scheduled=None, base_groups=None, base_prompts=None, base_neg=None, base_cfg=None, base_steps=None, base_clip_uuid=None, base_lora_hash=None):
     from modules import shared
-    from modules_forge import family_controls
+    from modules_forge import family_controls, prompt_route
     from modules_forge.comfy_recipes import model_advanced
 
+    base_edit_refs = getattr(p, '_edit_reference_latents', None)
+    base_extra_sig = _extra_network_signature(p)
     p.is_hr_pass = True
     try:
         if getattr(p, 'hr_checkpoint_info', None) is not None:
             notice(p, f'{label(family)} runs the hires pass on the loaded model: the hires checkpoint does not apply')
         latent = upscale(p, family, objects.vae if vae is None else vae, latent, firstpass_image=firstpass_image)
+        if firstpass_image is not None:
+            batch_size = len(getattr(p, 'seeds', None) or [0])
+            if batch_size > 1:
+                latent = latent.expand(batch_size, *latent.shape[1:]).contiguous()
         width, height = (side * family.latent['spatial'] for side in (latent.shape[-1], latent.shape[-2]))
         if base_ms is None:
             orig_unet = getattr(getattr(getattr(p, 'sd_model', None), 'forge_objects_original', None), 'unet', None) or objects.unet
@@ -1823,11 +2580,42 @@ def hires(p, family, unet, objects, latent, variant=None, dual=None, firstpass_i
         hr_prompts = getattr(p, 'hr_prompts', None) or p.prompts
         hr_neg = getattr(p, 'hr_negative_prompts', None) or p.negative_prompts
         groups = batches(hr_prompts, hr_neg)
-        scheduled = [conds(p, objects.clip, hr_prompts[g[0]], hr_neg[g[0]], steps, variant) for g in groups]
+        edit_refs_changed = False
+        if getattr(family, 'cls', None) in ('Flux2', 'Anima'):
+            hr_edit_refs = edit_references(p, family, objects.clip, vae, size=(width, height), hires=True)
+            edit_refs_changed = not _edit_latents_equal(hr_edit_refs, base_edit_refs)
+            p._edit_reference_latents = hr_edit_refs
+        hr_extra_sig = _extra_network_signature(p)
+        cur_clip_uuid = getattr(getattr(getattr(objects, 'clip', None), 'patcher', None), 'patches_uuid', None)
+        cur_lora_hash = getattr(p.sd_model, 'current_lora_hash', None)
+        route = prompt_route.route(p.sd_model)
+        can_reuse_base = (
+            base_scheduled is not None
+            and base_groups == groups
+            and base_prompts == hr_prompts
+            and base_neg == hr_neg
+            and not edit_refs_changed
+            and hr_extra_sig == base_extra_sig
+            and (base_clip_uuid is None or cur_clip_uuid == base_clip_uuid)
+            and (base_lora_hash is None or cur_lora_hash == base_lora_hash)
+            and getattr(p, 'hr_checkpoint_info', None) is None
+            and getattr(p, '_reference_encoder', _UNSET) in (_UNSET, None)
+            and not (steps != base_steps and any(_prompt_has_schedule(route, hr_prompts[g[0]]) or _prompt_has_schedule(route, hr_neg[g[0]]) for g in groups))
+            and (
+                getattr(family, 'negative_cond', None) == 'zero'
+                or _can_skip_uncond_at_cfg1(p, family, cfg, unet=unet, is_hr=True)
+                == _can_skip_uncond_at_cfg1(p, family, base_cfg, unet=unet, is_hr=False)
+            )
+        )
+        if can_reuse_base:
+            scheduled = [_clone_scheduled(part) for part in base_scheduled]
+        else:
+            scheduled = [conds(p, objects.clip, hr_prompts[g[0]], hr_neg[g[0]], steps, variant, cfg=cfg, unet=unet) for g in groups]
         return passes(p, family, unet, latent, groups, scheduled, steps, cfg, sampler_name(p.hr_sampler_name or p.sampler_name),
                       scheduler_name(p.hr_scheduler or p.scheduler), p.denoising_strength, hires=True, dual=dual)
     finally:
         p.is_hr_pass = False
+        p._edit_reference_latents = base_edit_refs
 
 
 def cold_start(unet):
@@ -1861,6 +2649,14 @@ def post_decode(p, family, pixels):
 
 
 def generate(p):
+    try:
+        return _generate(p)
+    finally:
+        p._edit_reference_latents = None
+        p._reference_encoder = _UNSET
+
+
+def _generate(p):
     import torch
     from modules import shared
     from modules.processing import DecodedSamples
@@ -1869,6 +2665,12 @@ def generate(p):
     family = p.sd_model.family
     p.native_seconds = None
     p._reference_pixels = None
+    cls = getattr(family, 'cls', None)
+    if cls in ('Flux2', 'Anima') or cls in _INIT_REFERENCE_OPTIONS:
+        for key in ('Reference images', 'Init image reference', 'Hires reference images', 'Klein reference resolution',
+                    'QwenImage21 reference resolution', 'Krea 2 reference method', 'Reference max side', 'MOSS edit format', 'MOSS edit image strength',
+                    *[entry[2] for entry in _INIT_REFERENCE_OPTIONS.values()]):
+            p.extra_generation_params.pop(key, None)
     if getattr(p, 'init_latent', None) is None:
         p.native_inpaint_cond = None
     stop_audio(family, txt2img=getattr(p, 'init_latent', None) is None)
@@ -1877,7 +2679,10 @@ def generate(p):
         raise ValueError(f'{label(family)} needs an integer seed, -1 for a random one: the request has none')
     if family.max_batch and p.batch_size > family.max_batch:
         raise ValueError(f'{label(family)} takes a batch size of at most {family.max_batch}: the request asks for {p.batch_size}')
-    variant = getattr(p, 'variant', None) or family_controls.detect_variant(family, getattr(getattr(p.sd_model, 'sd_checkpoint_info', None), 'filename', None))
+    raw_variant = getattr(p, 'variant', None)
+    variant = family_controls.resolve_variant(family, raw_variant) if raw_variant else family_controls.detect_variant(family, getattr(getattr(p.sd_model, 'sd_checkpoint_info', None), 'filename', None))
+    if raw_variant and variant:
+        p.variant = variant
     spec = (family.variants or {}).get(variant) or {}
     needs = spec.get('recipe')
     if needs is not None and recipe(needs) is None:
@@ -1927,16 +2732,18 @@ def generate(p):
             or getattr(p, 'hr_mu_by_resolution', None) is not None
         )
         p.sd_model.forge_objects.unet = shift(p, family, objects.unet, variant, silent_notices=has_hr_override)
+        if getattr(p, 'scripts', None) is not None:
+            p.scripts.process_before_every_sampling(p, native_gallery=True)
         high_script_unet = p.sd_model.forge_objects.unet
         unet = apply_unet_tiling(recipes(p, family, high_script_unet), tiling)
         dual = prepare_low_expert(p, family, variant, tiling=tiling, script_unet=high_script_unet)
         firstpass_rgb = firstpass_image.convert('RGB')
+        init_samples = None
         if getattr(p, 'latent_scale_mode', None) is not None:
             arr = numpy.moveaxis(numpy.array(firstpass_rgb, dtype=numpy.float32) / 255.0, 2, 0)
             init_samples = encode(vae, torch.from_numpy(arr).unsqueeze(0))
-            samples = hires(p, family, unet, objects, init_samples, variant, dual=dual, skip_nextjob=True, vae=vae, base_ms=pristine_ms)
-        else:
-            samples = hires(p, family, unet, objects, None, variant, dual=dual, firstpass_image=firstpass_rgb, skip_nextjob=True, vae=vae, base_ms=pristine_ms)
+        samples = hires(p, family, unet, objects, init_samples, variant, dual=dual, firstpass_image=firstpass_rgb,
+                        skip_nextjob=True, vae=vae, base_ms=pristine_ms)
         hr_prompts = getattr(p, 'hr_prompts', None) or p.prompts
         hr_neg = getattr(p, 'hr_negative_prompts', None) or p.negative_prompts
         groups = batches(hr_prompts, hr_neg)
@@ -1947,10 +2754,16 @@ def generate(p):
         groups = batches(p.prompts, p.negative_prompts)
         p_seeds = getattr(p, 'seeds', None)
         scheduled, group_seconds = [], []
+        if cls in ('Flux2', 'Anima'):
+            p._edit_reference_latents = edit_references(p, family, objects.clip, vae, init=getattr(p, 'init_latent', None))
+        elif getattr(p, '_init_reference', None) is not None or cls == 'MOSSImage' and init_reference_option(family) != 'Disable':
+            p._reference_encoder = references(p, family, vae)
+        base_clip_uuid = getattr(getattr(getattr(objects, 'clip', None), 'patcher', None), 'patches_uuid', None)
+        base_lora_hash = getattr(p.sd_model, 'current_lora_hash', None)
         for g in groups:
             g_sec = [None]
             g_seed = int(p_seeds[g[0]]) if p_seeds and g[0] < len(p_seeds) else (int(p_seeds[0]) if p_seeds else int(getattr(p, 'seed', 0) or 0))
-            scheduled.append(conds(p, objects.clip, p.prompts[g[0]], p.negative_prompts[g[0]], p.steps, variant, seed=g_seed, on_seconds=lambda s, box=g_sec: box.__setitem__(0, s)))
+            scheduled.append(conds(p, objects.clip, p.prompts[g[0]], p.negative_prompts[g[0]], p.steps, variant, seed=g_seed, on_seconds=lambda s, box=g_sec: box.__setitem__(0, s), cfg=p.cfg_scale, unet=objects.unet))
             group_seconds.append(g_sec[0])
         per_group_audio = audio and len(groups) > 1 and len(set(group_seconds)) > 1
         if not per_group_audio and group_seconds and group_seconds[0] is not None:
@@ -1999,7 +2812,12 @@ def generate(p):
                              1.0 if init is None else p.denoising_strength, getattr(p, 'denoise_mask', None) if made is None else made.get('noise_mask'),
                              temporal=made_audio.get('downscale_ratio_temporal'), dual=dual)
         if hires_fix and not (shared.state.interrupted or shared.state.skipped):
-            samples = hires(p, family, unet, objects, samples, variant, dual=dual, vae=vae, base_ms=pristine_ms)
+            samples = hires(
+                p, family, unet, objects, samples, variant, dual=dual, vae=vae, base_ms=pristine_ms,
+                base_scheduled=scheduled, base_groups=groups, base_prompts=p.prompts, base_neg=p.negative_prompts,
+                base_cfg=p.cfg_scale, base_steps=p.steps,
+                base_clip_uuid=base_clip_uuid, base_lora_hash=base_lora_hash,
+            )
             hr_prompts = getattr(p, 'hr_prompts', None) or p.prompts
             hr_neg = getattr(p, 'hr_negative_prompts', None) or p.negative_prompts
             groups = batches(hr_prompts, hr_neg)
@@ -2008,11 +2826,7 @@ def generate(p):
     if audio:
         return DecodedSamples(waves(p, family, objects, samples))
     exact_parity = bool(getattr(shared.opts, 'batch_seed_exact_parity', True))
-    pixels = (
-        torch.cat([decode(vae, samples[i:i + 1], family.decode_tiled) for i in range(samples.shape[0])], dim=0)
-        if exact_parity and not getattr(samples, 'is_nested', False) and samples.shape[0] > 1
-        else decode(vae, samples, family.decode_tiled)
-    )
+    pixels = _decode_rows(vae, samples, family.decode_tiled, exact_parity=exact_parity)
     pixels = post_decode(p, family, pixels)
     out = DecodedSamples(images(p, pixels))
     if getattr(p, 'native_frames', None):

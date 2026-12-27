@@ -50,6 +50,29 @@ function extract_image_from_gallery(gallery) {
     return [[gallery[index]]];
 }
 
+// Use the gallery index once, while the source tab is still active. The generation
+// record also works for unsaved images and for images with PNG metadata disabled.
+function extract_image_and_infotext(gallery, generationInfo) {
+    if (!gallery?.length) return [[], ""];
+    const selected = selected_gallery_index();
+    const index = selected < 0 ? 0 : selected;
+    if (index >= gallery.length) return [[], ""];
+    const item = [gallery[index]];
+    try {
+        const info = JSON.parse(generationInfo);
+        const mapped = info?.gallery_infotext_indices;
+        const i = Array.isArray(mapped) ? mapped[index] : index;
+        const first = info?.index_of_first_image ?? 0;
+        const text = info?.infotexts?.[i];
+        if (index >= first && Number.isInteger(i) && i >= first && typeof text === "string") {
+            return [item, text];
+        }
+    } catch {
+        // Missing or stale generation information should not overwrite the target.
+    }
+    return [item, ""];
+}
+
 window.args_to_array = Array.from; // Compatibility with e.g. extensions that may expect this to be around
 
 // by the id of the tab, which stays when tabs are hidden, reordered or renamed
@@ -248,6 +271,7 @@ function showRestoreProgressButton(tabname, show) {
 }
 
 function submit_tab(tabname, args, outputCount) {
+    if (typeof reforgeDrafts !== "undefined") reforgeDrafts.clear(tabname);
     clearTabSubmitPending(tabname);
     showSubmitButtons(tabname, false);
 
@@ -267,6 +291,10 @@ function submit_tab(tabname, args, outputCount) {
             if (typeof recalculate_unknown_prompt_tokens === 'function') {
                 recalculate_unknown_prompt_tokens();
             }
+            const pending = gradioApp().getElementById(tabname + '_textual_inversion_cards')?.querySelector('.ti-awaiting-model');
+            if (pending?.getClientRects().length) {
+                gradioApp().getElementById(tabname + '_sync_embeddings')?.click();
+            }
         }
     });
 
@@ -278,14 +306,21 @@ function submit_tab(tabname, args, outputCount) {
 }
 
 function submit() {
+    if (typeof setPendingGalleryUpscaleIndex === "function") {
+        setPendingGalleryUpscaleIndex('txt2img', null);
+    }
     // outputs: gallery, generation_info, html_info, html_log
     return submit_tab('txt2img', arguments, 4);
 }
 
 function submit_txt2img_upscale() {
     var res = submit(...arguments);
+    var idx = selected_gallery_index();
 
-    res[2] = selected_gallery_index();
+    res[2] = idx;
+    if (typeof setPendingGalleryUpscaleIndex === "function") {
+        setPendingGalleryUpscaleIndex('txt2img', idx);
+    }
 
     return res;
 }
@@ -438,6 +473,21 @@ function ask_for_style_name(_, prompt_text, negative_prompt_text) {
     return [name_, prompt_text, negative_prompt_text];
 }
 
+// Intercept only the prompt toolbar. PNG Info and gallery transfers have their own buttons.
+if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("click", function(event) {
+        if (typeof opts === "undefined" || !opts.paste_safe_guard) return;
+        const button = event.target.closest?.("button#paste");
+        if (!button) return;
+        const tab = button.closest('[id^="tab_"]');
+        const negative = tab?.querySelector('[id$="_neg_prompt"] textarea');
+        if (negative?.value.trim() && !confirm("Reading generation parameters may replace your negative prompt. Continue?")) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+    }, true);
+}
+
 function confirm_clear_prompt(prompt, negative_prompt) {
     if (confirm("Delete prompt?")) {
         prompt = "";
@@ -506,6 +556,7 @@ onOptionsChanged(function() {
 let txt2img_textarea, img2img_textarea = undefined;
 
 function restart_reload() {
+    if (typeof reforgeDrafts !== "undefined") reforgeDrafts.stop();
     document.body.style.backgroundColor = "var(--background-fill-primary)";
     // hide the page instead of replacing it: Gradio 4 keeps updating its components until the reload and logs an
     // error for each one that is no longer in the document
@@ -542,6 +593,10 @@ function selectCheckpoint(name) {
 }
 
 function currentImg2imgSourceResolution(w, h, scaleBy) {
+    // The drawing buffer already has the file's dimensions before the preview image decodes.
+    const canvas = Array.from(gradioApp().querySelectorAll("#mode_img2img canvas.forge-drawing-canvas"))
+        .find(el => el.getClientRects().length && el.width > 1 && el.height > 1);
+    if (canvas) return [canvas.width, canvas.height, scaleBy];
     var img = gradioApp().querySelector('#mode_img2img > .tabitem[style*="display: flex"] :is(img, canvas), #mode_img2img > div[style="display: block;"] :is(img, canvas)');
     if (!img) return [0, 0, scaleBy];
     var width = img.naturalWidth || img.width;
@@ -749,7 +804,7 @@ var _gradioTextareaObserved = typeof WeakSet === "function" ? new WeakSet() : nu
 var _gradioTextareaPendingRaf = typeof WeakSet === "function" ? new WeakSet() : null;
 
 function isAutoResizeGradioTextarea(ta) {
-    if (!ta || ta.tagName !== "TEXTAREA") return false;
+    if (!ta || ta.tagName !== "TEXTAREA" || ta.closest?.(".prompts-scrollable")) return false;
     const rowsAttr = typeof ta.getAttribute === "function" ? ta.getAttribute("rows") : null;
     const rows = parseInt(rowsAttr, 10) || ta.rows || 0;
     if (rows <= 1) return false;

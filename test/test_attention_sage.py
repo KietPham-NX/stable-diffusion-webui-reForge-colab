@@ -191,6 +191,77 @@ def run_checks():
         and bool((out_fb[1] == 0).all().item())
     )
 
+    # 8. Self-attention (seq_q == seq_kv > 1) skips _guard_zero_v in both NHD and HND
+    self_ok = []
+    for skip_reshape in (False, True):
+        if skip_reshape:
+            q_s = torch.randn(2, 4, 32, 64, generator=gen, dtype=torch.bfloat16)
+            k_s = torch.randn(2, 4, 32, 64, generator=gen, dtype=torch.bfloat16)
+            v_s = torch.randn(2, 4, 32, 64, generator=gen, dtype=torch.bfloat16)
+        else:
+            q_s = torch.randn(2, 32, 4 * 64, generator=gen, dtype=torch.bfloat16)
+            k_s = torch.randn(2, 32, 4 * 64, generator=gen, dtype=torch.bfloat16)
+            v_s = torch.randn(2, 32, 4 * 64, generator=gen, dtype=torch.bfloat16)
+        seen_self = []
+        with mock.patch.object(attention_sage, "_is_cuda", return_value=True), \
+             mock.patch.object(attention_sage, "_guard_zero_v", side_effect=AssertionError("unexpected _guard_zero_v on self-attention")), \
+             mock.patch.object(attention_sage, "_sage_kernel", return_value=_fake_fp8_sage_kernel(seen_self)):
+            out_s = attention_sage.attention_sage_reforge(q_s, k_s, v_s, 4, skip_reshape=skip_reshape, skip_output_reshape=False)
+        self_ok.append(len(seen_self) == 1 and out_s.shape == (2, 32, 4 * 64) and bool(torch.isfinite(out_s).all().item()))
+    checks["self-attention (seq_q == seq_kv > 1) skips _guard_zero_v overhead in NHD and HND"] = all(self_ok)
+
+    # 9. NHD-strided skip_reshape=True (e.g. Anima/Flux/Wan) routes through tensor_layout="NHD" with zero-copy output and safe zero-V cross-attn
+    seen_layouts = []
+    out_ptrs = []
+
+    def tracking_kernel(q_in, k_in, v_in, tensor_layout="NHD", is_causal=False):
+        seen_layouts.append(tensor_layout)
+        out = _fake_fp8_sage_kernel([])(q_in, k_in, v_in, tensor_layout=tensor_layout, is_causal=is_causal).contiguous()
+        out_ptrs.append(out.data_ptr())
+        return out
+
+    q_nhd_v = torch.randn(2, 16, 4, 64, generator=gen, dtype=torch.bfloat16).transpose(1, 2)
+    k_nhd_v = torch.randn(2, 77, 4, 64, generator=gen, dtype=torch.bfloat16).transpose(1, 2)
+    v_nhd_v = torch.randn(2, 77, 4, 64, generator=gen, dtype=torch.bfloat16)
+    v_nhd_v[1] = 0
+    v_nhd_v = v_nhd_v.transpose(1, 2)
+    ref_nhd_x = _sdpa_reference(q_nhd_v[:1], k_nhd_v[:1], v_nhd_v[:1], "HND").transpose(1, 2).reshape(1, 16, 4 * 64)
+    with mock.patch.object(attention_sage, "_is_cuda", return_value=True), \
+         mock.patch.object(attention_sage, "_sage_kernel", return_value=tracking_kernel):
+        out_nhd_x = attention_sage.attention_sage_reforge(q_nhd_v, k_nhd_v, v_nhd_v, 4, skip_reshape=True, skip_output_reshape=False)
+    checks["NHD-strided skip_reshape=True uses NHD layout with zero-copy reshape and finite cross-attn zero-V guard"] = (
+        seen_layouts == ["NHD"]
+        and out_nhd_x.data_ptr() == out_ptrs[0]
+        and bool(torch.isfinite(out_nhd_x).all().item())
+        and bool((out_nhd_x[1] == 0).all().item())
+        and torch.equal(out_nhd_x[:1], ref_nhd_x)
+    )
+
+    # 10. REFORGE_SAGE_ZERO_V_MODE=safe|eps|off toggle
+    seen_eps = []
+    with mock.patch.dict(os.environ, {"REFORGE_SAGE_ZERO_V_MODE": "eps"}), \
+         mock.patch.object(attention_sage, "_is_cuda", return_value=True), \
+         mock.patch.object(attention_sage, "_guard_zero_v", side_effect=AssertionError("eps mode must not call _guard_zero_v")), \
+         mock.patch.object(attention_sage, "_sage_kernel", return_value=_fake_fp8_sage_kernel(seen_eps)):
+        out_eps = attention_sage.attention_sage_reforge(q, k, v, 4, skip_reshape=False, skip_output_reshape=False)
+    seen_off = []
+    with mock.patch.dict(os.environ, {"REFORGE_SAGE_ZERO_V_MODE": "off"}), \
+         mock.patch.object(attention_sage, "_is_cuda", return_value=True), \
+         mock.patch.object(attention_sage, "_guard_zero_v", side_effect=AssertionError("off mode must not call _guard_zero_v")), \
+         mock.patch.object(attention_sage, "_guard_zero_v_eps", side_effect=AssertionError("off mode must not call _guard_zero_v_eps")), \
+         mock.patch.object(attention_sage, "_sage_kernel", return_value=_fake_fp8_sage_kernel(seen_off)):
+        out_off = attention_sage.attention_sage_reforge(q, k, v, 4, skip_reshape=False, skip_output_reshape=False)
+    checks["REFORGE_SAGE_ZERO_V_MODE supports safe (default), eps (1e-4 finite without output mask), and off"] = (
+        attention_sage._zero_v_mode() == "safe"
+        and len(seen_eps) == 1
+        and bool(torch.isfinite(out_eps).all().item())
+        and float(out_eps[1].abs().max().item()) <= 2e-4
+        and torch.equal(out_eps[0], out_kv[0])
+        and len(seen_off) == 1
+        and bool((seen_off[0][1] == 0).all().item())
+        and bool(torch.isnan(out_off[1]).all().item())
+    )
+
     return checks
 
 

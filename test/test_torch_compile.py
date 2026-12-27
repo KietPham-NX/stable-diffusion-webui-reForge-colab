@@ -234,7 +234,17 @@ def knob_checks():
         "settings: mode lite from Settings or the flag compiles with list_mode_options('lite'), whose keys torch.compile accepts": (
             kwargs(torch_compile_mode="lite")[0] == lite and kwargs("--torch-compile-mode", "lite")[0] == lite and set(list_mode_options("lite")) <= set(list_options())),
         "settings: CUDA graphs on from Settings keeps triton.cudagraphs for reduce-overhead and max-autotune without sage, without a warning": all(
-            plain == (dict(list_mode_options(mode), **emulate, **{"triton.cudagraphs": True}), []) for mode, (plain, _, _) in graphs.items()),
+            plain == (
+                dict(
+                    list_mode_options(mode),
+                    **emulate,
+                    **{"triton.cudagraphs": True},
+                    **({"max_autotune_conv_backends": "ATEN"} if list_mode_options(mode).get("max_autotune") and getattr(torch.version, "cuda", None) and not getattr(torch.version, "hip", None) else {}),
+                ),
+                [],
+            )
+            for mode, (plain, _, _) in graphs.items()
+        ),
         "settings: CUDA graphs on from Settings with sage turns triton.cudagraphs off as the flag does, the warning names the source": all(
             sage[0].get("triton.cudagraphs") is False and sage[0] == flag[0]
             and sage[1] == [(sage_warning, f"mode {mode} and the torch.compile CUDA graphs setting", "sage attention is active")]
@@ -294,6 +304,15 @@ def dims_checks():
                                                          and marked(torch_compile.dynamic_dims_hook(family("video", 3)), 1, 16, 8, 8) == set())
     audio = torch_compile.dynamic_dims_hook(family("audio", 1))
     checks["dims: a family with a 1D latent format marks nothing"] = marked(audio, 1, 8, 64) == set()
+    ctx_kw = torch.zeros(1, 32, 64)
+    image(None, (torch.zeros(1, 16, 8, 8), torch.zeros(1)), {"context": ctx_kw})
+    ctx_pos = torch.zeros(1, 48, 64)
+    image(None, (torch.zeros(1, 16, 8, 8), torch.zeros(1), ctx_pos))
+    ctx_2d = torch.zeros(1, 64)
+    image(None, (torch.zeros(1, 16, 8, 8), torch.zeros(1)), {"context": ctx_2d})
+    checks["dims: 3D context tensor has dim 1 soft-marked dynamic via kwarg or positional arg, 2D context is untouched"] = (
+        soft_marks(ctx_kw) == {1} and soft_marks(ctx_pos) == {1} and soft_marks(ctx_2d) == set()
+    )
     return checks
 
 
@@ -862,7 +881,7 @@ def reconcile_checks():
     import inspect
     import torch
     from modules import processing, sd_samplers_common, shared
-    from modules_forge import args_parser, sampling_host, torch_compile
+    from modules_forge import args_parser, refiner_stage, sampling_host, torch_compile
     from modules_forge.unet_patcher import UnetPatcher
 
     cpu = torch.device("cpu")
@@ -983,8 +1002,10 @@ def reconcile_checks():
             all(batch_loop.index(a) < batch_loop.index(b) for a, b in zip(order, order[1:])),
         "processing: the hires checkpoint and both refiner paths reconcile the model they load before its LoRA": (
             before_lora(hires, "reload_model_weights(info=self.hr_checkpoint_info)", "return self.sample_hr_pass(")
-            and before_lora(inspect.getsource(sd_samplers_common.apply_refiner), "reload_model_weights(info=refiner_checkpoint_info)", "extra_networks.activate(")
-            and before_lora(inspect.getsource(sampling_host.sample_processing), "reload_model_weights(info=p.refiner_checkpoint_info)", "extra_networks.activate(")),
+            and before_lora(inspect.getsource(sd_samplers_common.apply_refiner), "reload_model_weights(info=refiner_checkpoint_info)", "refiner_stage.activate(")
+            and before_lora(inspect.getsource(sampling_host.sample_processing), "reload_model_weights(info=p.refiner_checkpoint_info)", "refiner_stage.activate(")
+            and "extra_networks.activate(p, p.extra_network_data)" in inspect.getsource(refiner_stage.activate)
+            and "extra_networks.activate(p, data)" in inspect.getsource(refiner_stage.activate)),
     }
 
 
@@ -1036,6 +1057,89 @@ def unload_checks():
     return checks
 
 
+def inductor_tuning_checks():
+    import torch
+    from torch._inductor import config as inductor_config, list_options
+    from modules_forge import args_parser, torch_compile
+
+    env_keys = (
+        "REFORGE_COMPILE_CONV_BACKENDS",
+        "REFORGE_COMPILE_CPP_WRAPPER",
+        "REFORGE_COMPILE_REALIZE_READS",
+        "REFORGE_COMPILE_GEMM_BACKENDS",
+    )
+
+    def opts_for(*flags, env=None, cuda="13.4", hip=None):
+        cmd_args = args_parser.parser.parse_known_args(list(flags))[0]
+        clean_env = {k: v for k, v in os.environ.items() if k not in env_keys}
+        if env:
+            clean_env.update(env)
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(torch.version, "cuda", cuda), \
+             mock.patch.object(torch.version, "hip", hip), \
+             mock.patch("logging.warning") as warning, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = torch_compile.compile_kwargs(cmd_args, False)
+        return {k: v for k, v in result["options"].items() if k != "guard_filter_fn"}, [c.args for c in warning.call_args_list]
+
+    nv_ma, _ = opts_for("--torch-compile-mode", "max-autotune")
+    nv_manc, _ = opts_for("--torch-compile-mode", "max-autotune-no-cudagraphs")
+    nv_flag, _ = opts_for("--torch-compile-max-autotune")
+    nv_def, _ = opts_for("--torch-compile-mode", "default")
+    nv_ro, _ = opts_for("--torch-compile-mode", "reduce-overhead")
+    hip_ma, _ = opts_for("--torch-compile-mode", "max-autotune", cuda="13.4", hip="6.3")
+    cpu_ma, _ = opts_for("--torch-compile-mode", "max-autotune", cuda=None, hip=None)
+    conv_ov, _ = opts_for("--torch-compile-mode", "max-autotune", env={"REFORGE_COMPILE_CONV_BACKENDS": "aten,triton"})
+    cppw_on, _ = opts_for("--torch-compile-mode", "default", env={"REFORGE_COMPILE_CPP_WRAPPER": "1"})
+    cppw_off, _ = opts_for("--torch-compile-mode", "default", env={"REFORGE_COMPILE_CPP_WRAPPER": "0"})
+    realize_2, _ = opts_for("--torch-compile-mode", "default", env={"REFORGE_COMPILE_REALIZE_READS": "2"})
+    realize_bad, bad_warns = opts_for("--torch-compile-mode", "default", env={"REFORGE_COMPILE_REALIZE_READS": "abc"})
+    realize_zero, zero_warns = opts_for("--torch-compile-mode", "default", env={"REFORGE_COMPILE_REALIZE_READS": "0"})
+    gemm_aten, _ = opts_for("--torch-compile-mode", "max-autotune", env={"REFORGE_COMPILE_GEMM_BACKENDS": "aten"})
+    cg_opts, _ = opts_for(
+        "--torch-compile-backend", "cudagraphs",
+        env={"REFORGE_COMPILE_CONV_BACKENDS": "ATEN", "REFORGE_COMPILE_CPP_WRAPPER": "1", "REFORGE_COMPILE_REALIZE_READS": "2", "REFORGE_COMPILE_GEMM_BACKENDS": "ATEN"},
+    )
+    all_keys = {"max_autotune_conv_backends", "max_autotune_gemm_backends", "cpp_wrapper", "realize_reads_threshold"}
+    with inductor_config.patch({"max_autotune_conv_backends": "ATEN", "max_autotune_gemm_backends": "ATEN", "cpp_wrapper": True, "realize_reads_threshold": 2}):
+        patch_ok = (
+            inductor_config.max_autotune_conv_backends == "ATEN"
+            and inductor_config.max_autotune_gemm_backends == "ATEN"
+            and inductor_config.cpp_wrapper is True
+            and inductor_config.realize_reads_threshold == 2
+        )
+
+    return {
+        "inductor tuning: NVIDIA CUDA autotune modes default max_autotune_conv_backends=ATEN; non-autotune modes stay clean": (
+            nv_ma.get("max_autotune_conv_backends") == "ATEN"
+            and nv_manc.get("max_autotune_conv_backends") == "ATEN"
+            and nv_flag.get("max_autotune_conv_backends") == "ATEN"
+            and "max_autotune_conv_backends" not in nv_def
+            and "max_autotune_conv_backends" not in nv_ro
+        ),
+        "inductor tuning: ROCm/HIP and CPU-only builds do not force max_autotune_conv_backends=ATEN; env override wins": (
+            "max_autotune_conv_backends" not in hip_ma
+            and "max_autotune_conv_backends" not in cpu_ma
+            and conv_ov.get("max_autotune_conv_backends") == "ATEN,TRITON"
+        ),
+        "inductor tuning: A/B env knobs REFORGE_COMPILE_{CPP_WRAPPER,REALIZE_READS,GEMM_BACKENDS} default off, apply when set, and guard invalid ints": (
+            "cpp_wrapper" not in nv_def
+            and "realize_reads_threshold" not in nv_def
+            and "max_autotune_gemm_backends" not in nv_ma
+            and cppw_on.get("cpp_wrapper") is True
+            and cppw_off.get("cpp_wrapper") is False
+            and realize_2.get("realize_reads_threshold") == 2
+            and "realize_reads_threshold" not in realize_bad and len(bad_warns) == 1
+            and "realize_reads_threshold" not in realize_zero and len(zero_warns) == 1
+            and gemm_aten.get("max_autotune_gemm_backends") == "ATEN"
+            and cg_opts == {}
+        ),
+        "inductor tuning: all 4 tuning keys exist in torch._inductor.list_options() and patch cleanly": (
+            all_keys <= set(list_options()) and patch_ok
+        ),
+    }
+
+
 def main():
     sys.path.insert(0, ROOT)
     with tempfile.TemporaryDirectory() as data:
@@ -1045,7 +1149,7 @@ def main():
         from modules import shared_init
         shared_init.initialize()
         importlib.import_module("modules.processing")
-        checks = {**compile_checks(), **static_checks(), **knob_checks(), **dims_checks(), **specialized_checks(), **sage_checks(), **loader_checks(), **a1111_checks(), **inference_checks(), **flash_fake_checks(), **guard_checks(), **wanted_checks(), **settings_checks(), **role_loader_checks(), **reconcile_checks(), **unload_checks()}
+        checks = {**compile_checks(), **static_checks(), **knob_checks(), **inductor_tuning_checks(), **dims_checks(), **specialized_checks(), **sage_checks(), **loader_checks(), **a1111_checks(), **inference_checks(), **flash_fake_checks(), **guard_checks(), **wanted_checks(), **settings_checks(), **role_loader_checks(), **reconcile_checks(), **unload_checks()}
     for name, ok in checks.items():
         print("ok  " if ok else "FAIL", name)
     print("OK" if all(checks.values()) else "FAIL")

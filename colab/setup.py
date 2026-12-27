@@ -48,7 +48,7 @@ DEFAULT_WEBUI = "/content/stable-diffusion-webui-reForge"
 ENV_MARKER = "/tmp/reforge_system_env.json"
 RUNTIME_CONSTRAINTS = "/tmp/reforge_constraints.txt"
 DEFAULT_LAUNCH_ARGS = "--share --enable-insecure-extension-access"
-# Preinstalled on Colab, need protobuf>=5 and break under reForge's protobuf 3.20 pin:
+# Preinstalled on Colab, need protobuf>=5 and break if an older sync left protobuf 3.20:
 # pytorch_lightning imports wandb and only catches ModuleNotFoundError.
 COLAB_CONFLICTS = ("wandb",)
 LOW_VRAM_SETTINGS = {

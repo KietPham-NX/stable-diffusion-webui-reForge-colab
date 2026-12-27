@@ -3,7 +3,7 @@ import enum
 import inspect
 from pathlib import Path
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictStr, create_model
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, StrictStr, create_model
 from typing import Annotated, Any, Optional, Literal, Union
 from inflection import underscore
 from modules.paths_internal import normalized_filepath
@@ -107,7 +107,16 @@ class PydanticModelGenerator:
         DynamicModel = create_model(self._model_name, __config__=ConfigDict(populate_by_name=True, frozen=False), **fields)
         return DynamicModel
 
+def flow_match_fields(prefix=""):
+    from modules_forge.flow_match import FLAGS
+
+    return [{"key": prefix + flag, "type": Optional[StrictBool], "default": None,
+             "description": "FlowMatch only. Choose at most one sigma curve. Dynamic uses Neo's neutral shift."}
+            for flag in FLAGS]
+
+
 FAMILY_FIELDS = [
+    *flow_match_fields(),
     {"key": "prompt", "type": Optional[str | list[str]], "default": "", "description": "the prompt, or a list with one prompt per image, batch_size times n_iter prompts long"},
     {"key": "variant", "type": Optional[str], "default": None, "description": "variant of the model family, one of the variants its descriptor names"},
     {"key": "recipes", "type": Optional[dict[str, Any]], "default": None, "description": "family recipes by name: null or false turns one off, true keeps its defaults, an object sets its arguments"},
@@ -133,10 +142,11 @@ FAMILY_FIELDS = [
     {"key": "camera_pose", "type": Optional[Literal[family_hints.CAMERA_POSES]], "default": None, "description": f"camera motion for the video conditioning recipes that take it, one of {', '.join(family_hints.CAMERA_POSES)}"},
     {"key": "duration", "type": Optional[Annotated[float, Field(gt=0)]], "default": None, "description": "seconds of audio for a model that makes only audio, the duration of the family defaults without it"},
     {"key": "lyrics", "type": Optional[str], "default": "", "description": "lyrics for a model that makes only audio, for the family recipes that take them"},
-    {"key": "easycache_mode", "type": Optional[Literal["Off", "EasyCache", "LazyCache"]], "default": None, "description": "step caching recipe: Off leaves sampling untouched, EasyCache or LazyCache enables step caching"},
-    {"key": "easycache_reuse_threshold", "type": Optional[Annotated[float, Field(ge=0.0, le=3.0)]], "default": None, "description": "threshold for reusing cached denoising steps in EasyCache/LazyCache"},
-    {"key": "easycache_start_percent", "type": Optional[Annotated[float, Field(ge=0.0, le=1.0)]], "default": None, "description": "relative sampling position to start EasyCache/LazyCache"},
-    {"key": "easycache_end_percent", "type": Optional[Annotated[float, Field(ge=0.0, le=1.0)]], "default": None, "description": "relative sampling position to stop EasyCache/LazyCache"},
+    {"key": "easycache_mode", "type": Optional[Literal["Off", "EasyCache", "LazyCache", "ForecastCache"]], "default": None, "description": "step caching recipe: Off leaves sampling untouched, EasyCache, LazyCache, or ForecastCache enables step caching"},
+    {"key": "easycache_reuse_threshold", "type": Optional[Annotated[float, Field(ge=0.0, le=3.0)]], "default": None, "description": "threshold for reusing cached denoising steps in EasyCache/LazyCache/ForecastCache"},
+    {"key": "easycache_start_percent", "type": Optional[Annotated[float, Field(ge=0.0, le=1.0)]], "default": None, "description": "relative sampling position to start EasyCache/LazyCache/ForecastCache"},
+    {"key": "easycache_end_percent", "type": Optional[Annotated[float, Field(ge=0.0, le=1.0)]], "default": None, "description": "relative sampling position to stop EasyCache/LazyCache/ForecastCache"},
+    {"key": "easycache_max_skip", "type": Optional[Annotated[int, Field(ge=1, le=100)]], "default": None, "description": "maximum consecutive forecast steps when easycache_mode is ForecastCache"},
     {"key": "easycache_verbose", "type": Optional[bool], "default": None, "description": "whether to log verbose EasyCache/LazyCache information"},
     {"key": "low_noise_expert", "type": Optional[str], "default": None, "description": "low-noise diffusion model expert for two-stage dual-expert sampling (checkpoint title, diffusion model filename, or path)"},
     {"key": "expert_boundary", "type": Optional[Annotated[float, Field(ge=0.0, le=1.0)]], "default": None, "description": "boundary at which dual-expert sampling hands off from high-noise to low-noise expert"},
@@ -156,6 +166,7 @@ StableDiffusionTxt2ImgProcessingAPI = PydanticModelGenerator(
         {"key": "alwayson_scripts", "type": dict, "default": {}},
         {"key": "force_task_id", "type": Optional[str], "default": None},
         {"key": "infotext", "type": Optional[str], "default": None},
+        *flow_match_fields("hr_"),
         {"key": "hr_shift", "type": Optional[float], "default": None, "description": "shift of a flow model or mu of a flux model for the hires pass; without it the first pass value applies"},
         {"key": "hr_mu_by_resolution", "type": Optional[bool], "default": None, "description": "enable or disable mu from the hires image size; without it the first pass setting applies"},
         {"key": "hr_ztsnr", "type": Optional[bool], "default": None, "description": "enable or disable zero terminal SNR on a discrete v-prediction model for the hires pass; without it the first pass setting applies"},
@@ -184,8 +195,8 @@ StableDiffusionImg2ImgProcessingAPI = PydanticModelGenerator(
 ).generate_model()
 
 class MediaItem(BaseModel):
-    data: str = Field(title="Data", description="the file in base64: an mp4 with h264 video and, when the model makes sound, an aac audio track for a video, a flac file for an audio")
-    mime: str = Field(title="MIME type", description="video/mp4 for a video, audio/flac for an audio")
+    data: str = Field(title="Data", description="Base64 MP4 or MKV video with optional AAC, or a standalone audio file.")
+    mime: str = Field(title="MIME type", description="video/mp4 or video/x-matroska for video, audio/flac, audio/wav or audio/mpeg for audio")
     fps: Optional[float] = Field(default=None, title="FPS", description="frames per second of a video")
     frames: Optional[int] = Field(default=None, title="Frames", description="number of frames of a video")
     sample_rate: Optional[int] = Field(default=None, title="Sample rate", description="sample rate of an audio or of the audio track of a video, null for a video without sound")
@@ -281,6 +292,18 @@ for key, metadata in opts.data_labels.items():
         fields.update({key: (Optional[optType], Field(default=None))})
 
 OptionsModel = create_model("Options", **fields)
+
+
+def options_response_model():
+    # The integrated extension registers its setting after this module is imported.
+    # Only opt this public field into the API, not arbitrary extension settings.
+    key = "control_net_model_cache_size"
+    if key in OptionsModel.model_fields or key not in opts.data_labels:
+        return OptionsModel
+    info = opts.data_labels[key]
+    return create_model("OptionsWithControlNet", __base__=OptionsModel,
+                        control_net_model_cache_size=(int, Field(default=info.default, ge=0, le=10, description=info.label)))
+
 
 def _flag_field_type(flag):
     enum_type = flag.type if isinstance(flag.type, type) and issubclass(flag.type, enum.Enum) else getattr(flag, "_enum", None)

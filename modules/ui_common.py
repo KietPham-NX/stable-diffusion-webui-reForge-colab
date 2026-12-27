@@ -163,7 +163,15 @@ def save_files(js_data, images, do_make_zip, index):
     return gr.update(value=fullfns, visible=True), plaintext_to_html(f"Saved: {filenames[0]}")
 
 
-def media_outputs(generation_info):
+def video_player(path):
+    # Gradio may remux or transcode MKV to a browser-compatible MP4. Only the
+    # separate file list can reliably offer the original container for download.
+    preview = path is not None and os.path.splitext(path)[1].lower() == ".mkv"
+    return gr.update(value=path, visible=path is not None, label="Video preview" if preview else "Video",
+                     buttons=[] if preview else ["download"])
+
+
+def media_outputs(generation_info, *, include_downloads=False):
     from modules_forge import media
     try:
         info = json.loads(generation_info)
@@ -172,7 +180,11 @@ def media_outputs(generation_info):
     found = media.recall(info.get("job_timestamp"), info.get("infotexts"))
     video = next((path for kind, path in found if kind != "audio"), None)
     audio = next((path for kind, path in found if kind == "audio"), None)
-    return gr.update(value=video, visible=video is not None), gr.update(value=audio, visible=audio is not None)
+    players = video_player(video), gr.update(value=audio, visible=audio is not None)
+    if not include_downloads:
+        return players
+    originals = [path for _, path in found if os.path.splitext(path)[1].lower() == ".mkv"]
+    return *players, gr.update(value=originals or None, visible=bool(originals))
 
 
 @dataclasses.dataclass
@@ -220,7 +232,8 @@ def create_output_panel(tabname, outdir, toprow=None, send_to=True):
             with gr.Group(elem_id=f"{tabname}_gallery_container"):
                 res.gallery = gr.Gallery(label='Output', show_label=False, elem_id=f"{tabname}_gallery", columns=4, preview=True, height=shared.opts.gallery_height or None, interactive=False, type="pil", buttons=["download", "fullscreen"])
             if tabname != "extras":
-                res.video = gr.Video(label='Video', interactive=False, visible=False, elem_id=f"{tabname}_video", buttons=["download"])
+                res.video = gr.Video(label='Video', interactive=False, visible=False, autoplay=shared.opts.video_player_auto,
+                                     loop=shared.opts.video_player_loop, elem_id=f"{tabname}_video", buttons=["download"])
                 res.audio = gr.Audio(label='Audio', interactive=False, visible=False, elem_id=f"{tabname}_audio", buttons=["download"])
 
             with gr.Row(elem_id=f"image_buttons_{tabname}", elem_classes="image-buttons"):
@@ -236,6 +249,8 @@ def create_output_panel(tabname, outdir, toprow=None, send_to=True):
 
                 if send_to is True:
                     send_targets = ('img2img', 'inpaint', 'extras', '3d')
+                    if tabname == "img2img" and shared.opts.allow_i2i_send_info:
+                        send_targets = ('txt2img', *send_targets)
                 elif send_to:
                     send_targets = tuple(send_to)
                 else:
@@ -275,11 +290,13 @@ def create_output_panel(tabname, outdir, toprow=None, send_to=True):
                     res.html_log = gr.HTML(elem_id=f'html_log_{tabname}', elem_classes="html-log")
 
                     res.generation_info = gr.Textbox(visible=False, elem_id=f'generation_info_{tabname}')
-                    res.media_args = dict(fn=media_outputs, inputs=[res.generation_info], outputs=[res.video, res.audio], show_progress=False)
+                    res.media_args = dict(fn=lambda info: media_outputs(info, include_downloads=True), inputs=[res.generation_info],
+                                          outputs=[res.video, res.audio, download_files], show_progress=False)
                     if tabname in ('txt2img', 'img2img', *modules.scripts.MEDIA_TABS):
                         generation_info_button = res.generation_info_button = gr.Button(visible=False, elem_id=f"{tabname}_generation_info_button")
                         generation_info_button.click(
                             fn=update_generation_info,
+                            trigger_mode="always_last",
                             _js="function(x, y, z){ return [x, y, selected_gallery_index()] }",
                             inputs=[res.generation_info, res.infotext, res.infotext],
                             outputs=[res.infotext, res.infotext],
@@ -331,9 +348,13 @@ def create_output_panel(tabname, outdir, toprow=None, send_to=True):
             elif tabname == "video":
                 paste_field_names = list(modules.scripts.scripts_video.paste_field_names)
 
-            source_tabname = tabname if tabname in ("txt2img", "video") else None
+            image_source = tabname == "txt2img" or (tabname == "img2img" and shared.opts.allow_i2i_send_info)
+            source_tabname = tabname if image_source or tabname == "video" else None
+            gallery_info = res.generation_info if image_source and shared.opts.send_image_info_not_ui else None
             for paste_tabname, paste_button in buttons.items():
                 target_field_names = list(paste_field_names)
+                if image_source and shared.opts.send_cfg:
+                    target_field_names.append("CFG scale")
                 if tabname == "video":
                     extra_names = ["CFG scale", "Sampler", "Schedule type", "Variant", "Shift"]
                     if paste_tabname == "txt2img":
@@ -343,8 +364,9 @@ def create_output_panel(tabname, outdir, toprow=None, send_to=True):
                     paste_button=paste_button,
                     tabname=paste_tabname,
                     source_tabname=source_tabname,
-                    source_image_component=None if paste_tabname == "txt2img" else res.gallery,
+                    source_image_component=res.gallery if paste_tabname != "txt2img" or gallery_info is not None else None,
                     paste_field_names=target_field_names,
+                    generation_info=gallery_info,
                 ))
 
     return res

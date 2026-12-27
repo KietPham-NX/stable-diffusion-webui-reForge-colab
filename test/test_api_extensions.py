@@ -50,6 +50,7 @@ def run_checks(data):
     app.add_api_route("/sdapi/v1/cmd-flags", lambda: api.Api.get_cmd_flags(api_inst), methods=["GET"], response_model=models.FlagsModel)
     app.add_api_route("/sdapi/v1/options", lambda req=Body(...): api.Api.set_config(api_inst, req), methods=["POST"])
     app.add_api_route("/sdapi/v1/threed/run", lambda req=Body(...): api.Api.threed_run_api(api_inst, req), methods=["POST"])
+    app.add_api_route("/sdapi/v1/upscale/run", lambda req=Body(...): api.Api.upscale_run_api(api_inst, req), methods=["POST"])
     client = TestClient(app, raise_server_exceptions=False)
 
     response = client.get("/sdapi/v1/extensions")
@@ -200,6 +201,75 @@ def run_checks(data):
         and state_after_unknown == ("ckpt_a", "Automatic")
     )
 
+    with mock.patch.object(shared.opts, "set", wraps=shared.opts.set) as set_spy:
+        bad_values = {
+            "alpha_threshold": [None, True, -1, 256, 1.25, "16"],
+            "token_merging_stride": [0, 1.5, 9, True, None],
+            "token_merging_downsample": [0, 5, 2.75, False, "4"],
+            "token_merging_no_rand": [None, 1],
+            "txt2img_upscale_single_batch": [None, "true"],
+            "klein_do_reference": [0, None],
+            "anima_do_reference": [[], "yes"],
+            "qwen21_do_reference": [None, 1, "true"],
+            "krea2_do_reference": [None, 0, "false"],
+            "moss_do_reference": [None, True, 0, [], {}, "", "unknown"],
+            "control_net_model_cache_size": [None, True, -1, 11, 0.5, "0", []],
+            "use_dynamic_shifting": [0, "false"],
+            "use_beta_sigmas": [1, "true"],
+            "use_karras_sigmas": [0, None],
+            "use_exponential_sigmas": ["yes", {}],
+            "video_container": [None, "webm", "MP4", "", False, 0, [], {}],
+            "video_profile": [None, "ultrafast", "main10", []],
+            "sdxl_zero_neg": [None, 1],
+            "strip_whitespaces": [None, "false"],
+            "video_player_auto": [None, 0],
+        }
+        for option, values in bad_values.items():
+            for value in values:
+                result = client.post("/sdapi/v1/options", json={"samples_format": "webp", option: value})
+                assert result.status_code == 422 and option in result.json()["detail"], (option, value, result.text)
+        result = client.post("/sdapi/v1/options", json={"use_beta_sigmas": True, "use_karras_sigmas": True})
+        assert result.status_code == 422 and "FlowMatch" in result.json()["detail"]
+        for bad_rule in (None, [1], "-", "A=", "name+inf", "A=B\ninvalid"):
+            result = client.post("/sdapi/v1/options", json={"samples_format": "webp", "refiner_lora_replacement": bad_rule})
+            assert result.status_code == 422 and "Refiner LoRA" in result.json()["detail"]
+        checks["invalid export and prompt preferences are rejected before applying other changes"] = not set_spy.called
+
+    # The integrated extension registers after the base API schema in a full WebUI.
+    key = "control_net_model_cache_size"
+    with mock.patch.dict(shared.opts.data_labels, {key: shared.OptionInfo(5, "Model cache size")}), \
+            mock.patch.dict(shared.opts.data, {key: 0}):
+        api_inst.options_model = models.options_response_model()
+        assert key in api_inst.options_model.model_fields
+        assert api_inst.options_model.model_validate(shared.opts.data).control_net_model_cache_size == 0
+        assert client.post("/sdapi/v1/options", json={key: 2.0}).status_code == 200
+        assert shared.opts.data[key] == 2 and type(shared.opts.data[key]) is int
+    checks["ControlNet accepts cache size zero and exposes the setting after late registration"] = True
+
+    # Implicit img2img references share the same slots as explicit inputs.
+    from fastapi import HTTPException
+    for cls, option, recipe, maximum in (("QwenImage21", "qwen21_do_reference", "qwen21_edit", 16),
+                                         ("Krea2", "krea2_do_reference", "qwen_edit_plus", 3)):
+        descriptor = types.SimpleNamespace(cls=cls)
+        with mock.patch.object(family_controls, "effective", return_value=(None, descriptor, None)):
+            req = types.SimpleNamespace(override_settings={option: True}, init_images=["input"], recipes={},
+                                        reference_images=["reference"] * maximum)
+            try:
+                api._validate_input_references(req)
+            except HTTPException as error:
+                assert error.status_code == 422 and str(maximum) in error.detail
+            else:
+                raise AssertionError(f"{cls} accepted too many reference images")
+            req.recipes[recipe] = False
+            api._validate_input_references(req)
+            req.recipes.clear()
+            req.override_settings[option] = False
+            api._validate_input_references(req)
+            req.reference_images.pop()
+            req.override_settings[option] = True
+            api._validate_input_references(req)
+    checks["reference limits account for the first input, overrides and recipe opt-out"] = True
+
     # Frozen setting -> 403 BEFORE checkpoint load on both --freeze-specific-settings and --freeze-settings-in-sections
     checkpoint_load_calls = 0
 
@@ -308,6 +378,114 @@ def run_checks(data):
         and r_3d_bad_sched.status_code == 422
         and r_3d_valid.status_code == 200
         and seen_3d_calls == [("dpmpp_2m", "karras")]
+    )
+
+    # POST /sdapi/v1/options returns 422 (instead of 500) when sd_text_encoder='Automatic' cannot resolve
+    # for the active native diffusion model, while preserving the previous setting and allowing compatible pairs.
+    from modules import sd_text_encoder
+    from modules_forge import role_loader
+
+    fake_flux_info = types.SimpleNamespace(
+        filename=os.path.join(data, "models", "Stable-diffusion", "flux-2-klein-4b.safetensors"),
+        model_name="flux-2-klein-4b",
+        title="flux-2-klein-4b.safetensors",
+    )
+    fake_classic_info = types.SimpleNamespace(
+        filename=os.path.join(data, "models", "Stable-diffusion", "classic_sdxl.safetensors"),
+        model_name="classic_sdxl",
+        title="classic_sdxl.safetensors",
+    )
+    fake_flux_family = types.SimpleNamespace(name="Flux2", label="Flux2", roles={"text_encoder": None}, sampling_mode="native")
+    fake_flux_model = types.SimpleNamespace(sd_checkpoint_info=fake_flux_info, family=fake_flux_family)
+    fake_te_opt = types.SimpleNamespace(label="TE: qwen_3_4b", model_name="qwen_3_4b")
+    te_callback_calls = 0
+
+    def _fail_if_called():
+        nonlocal te_callback_calls
+        te_callback_calls += 1
+        raise RuntimeError("should not run callback when Automatic TE cannot resolve")
+
+    def _fake_native(path):
+        return fake_flux_family if path == fake_flux_info.filename else None
+
+    te_opt_info = shared.opts.data_labels["sd_text_encoder"]
+    ckpt_opt_info = shared.opts.data_labels["sd_model_checkpoint"]
+    with mock.patch.object(shared, "config_filename", cfg_file), \
+         mock.patch.object(sd_models.model_data, "sd_model", fake_flux_model), \
+         mock.patch.dict(sd_models.checkpoint_aliases, {fake_flux_info.title: fake_flux_info, fake_classic_info.title: fake_classic_info}, clear=False), \
+         mock.patch.object(sd_text_encoder, "text_encoder_options", [fake_te_opt]), \
+         mock.patch.object(role_loader, "native_diffusion_model", side_effect=_fake_native), \
+         mock.patch.object(role_loader, "automatic_text_encoder_option", return_value=None), \
+         mock.patch.object(te_opt_info, "onchange", _fail_if_called), \
+         mock.patch.object(ckpt_opt_info, "onchange", lambda: None), \
+         mock.patch.dict(shared.opts.data, {"sd_model_checkpoint": fake_flux_info.title, "sd_text_encoder": fake_te_opt.label}, clear=False):
+        r_auto_missing = client.post("/sdapi/v1/options", json={"sd_text_encoder": "Automatic"})
+        kept_after_422 = shared.opts.data.get("sd_text_encoder")
+        r_manual_ok = client.post("/sdapi/v1/options", json={"sd_text_encoder": fake_te_opt.label})
+        r_pair_classic = client.post(
+            "/sdapi/v1/options",
+            json={"sd_model_checkpoint": fake_classic_info.title, "sd_text_encoder": "Automatic"},
+        )
+        after_pair_classic = (shared.opts.data.get("sd_model_checkpoint"), shared.opts.data.get("sd_text_encoder"))
+
+    checks["POST /sdapi/v1/options returns 422 on unresolvable Automatic TE without mutating or calling reload, and allows paired switch"] = (
+        r_auto_missing.status_code == 422
+        and "Flux2 needs a text encoder" in r_auto_missing.json().get("detail", "")
+        and kept_after_422 == fake_te_opt.label
+        and te_callback_calls == 0
+        and r_manual_ok.status_code == 200
+        and r_pair_classic.status_code == 200
+        and after_pair_classic == (fake_classic_info.title, "Automatic")
+    )
+
+    # POST /sdapi/v1/upscale/run distinguishes omitted fields from invalid values (0, bool, null, [], "") with 422
+    from modules_forge import sr_tools
+
+    upscale_calls = []
+
+    def fake_seedvr2(src, **kwargs):
+        upscale_calls.append(kwargs)
+        return ([Image.new("RGB", (8, 8), (1, 2, 3))], None, {"ok": True})
+
+    base_upscale = {"tool": "seedvr2", "image": img_b64}
+    bad_upscale_cases = [
+        {"fps": 0},
+        {"fps": "0"},
+        {"fps": -5},
+        {"fps": False},
+        {"fps": True},
+        {"fps": []},
+        {"fps": ""},
+        {"fps": "abc"},
+        {"fps": "nan"},
+        {"fps": None},
+        {"steps": None},
+        {"steps": 0},
+        {"steps": True},
+        {"steps": 1.5},
+        {"steps": "test"},
+        {"scale": None},
+        {"scale": 0},
+        {"scale": -2},
+        {"scale": False},
+        {"scale": "nan"},
+    ]
+    with mock.patch.object(sr_tools, "run_seedvr2", side_effect=fake_seedvr2):
+        bad_statuses = [client.post("/sdapi/v1/upscale/run", json={**base_upscale, **extra}).status_code for extra in bad_upscale_cases]
+        calls_after_bad = len(upscale_calls)
+        r_up_default = client.post("/sdapi/v1/upscale/run", json=base_upscale)
+        r_up_fps_int = client.post("/sdapi/v1/upscale/run", json={**base_upscale, "fps": 24, "steps": 2, "scale": 1.5})
+        r_up_fps_frac = client.post("/sdapi/v1/upscale/run", json={**base_upscale, "fps": 23.976})
+
+    checks["POST /sdapi/v1/upscale/run rejects invalid fps/steps/scale values with 422 before calling runner and accepts omitted/valid values"] = (
+        all(code == 422 for code in bad_statuses)
+        and calls_after_bad == 0
+        and r_up_default.status_code == 200
+        and r_up_fps_int.status_code == 200
+        and r_up_fps_frac.status_code == 200
+        and len(upscale_calls) == 3
+        and upscale_calls[1]["steps"] == 2
+        and upscale_calls[1]["scale"] == 1.5
     )
 
     return checks

@@ -153,16 +153,72 @@ class CompVisVDenoiser(DiscreteVDDPMDenoiser):
         return self.inner_model.apply_model(x, t, cond)
 
 
-def native_sigmas(model_sampling, scheduler, steps, denoise=1.0, sampler=None):
+def use_img2img_fix_steps(p=None, hires=False, fix_steps=None):
+    """Match A1111 setup_img2img_steps: exact steps on Hires/Comfy direct calls, opts.img2img_fix_steps on img2img."""
+    if fix_steps is not None:
+        return bool(fix_steps)
+    if hires or p is None or bool(getattr(p, "is_hr_pass", False)):
+        return True
+    override_settings = getattr(p, "override_settings", None)
+    if isinstance(override_settings, dict) and "img2img_fix_steps" in override_settings:
+        return bool(override_settings["img2img_fix_steps"])
+    from modules import shared
+    return bool(getattr(getattr(shared, "opts", None), "img2img_fix_steps", False))
+
+
+def pass_sigmas(unet, scheduler, steps, denoise, sampler, *, p=None, latent=None, family=None, hires=False, fix_steps=None):
+    """Pass a pixel size only to schedules that need one, including refiner overrides."""
+    kwargs = {"p": p, "hires": hires}
+    if fix_steps is not None:
+        kwargs["fix_steps"] = fix_steps
+    if scheduler == 'flux2':
+        from modules import sd_schedulers
+
+        if family is None and p is not None:
+            family = getattr(getattr(p, 'sd_model', None), 'family', None)
+        spatial = (getattr(family, 'latent', None) or {}).get('spatial')
+        if not spatial and family is None:
+            fmt = getattr(getattr(unet, 'model', None), 'latent_format', None)
+            spatial = getattr(fmt, 'spacial_downscale_ratio', None)
+        if spatial and latent is not None and not getattr(latent, 'is_nested', False) and latent.ndim >= 4:
+            kwargs['size'] = (latent.shape[-1] * spatial, latent.shape[-2] * spatial)
+        elif p is not None:
+            kwargs['size'] = sd_schedulers.pass_size(p, hires)
+    elif scheduler == 'flow_match':
+        from modules_forge.flow_match import validate_sampler
+        if not getattr(p, "sampler_noise_scheduler_override", None):
+            validate_sampler({"dpm_fast": "DPM fast", "dpm_adaptive": "DPM adaptive"}.get(sampler), steps)
+    return native_sigmas(unet.get_model_object("model_sampling"), scheduler, steps, denoise, sampler=sampler, **kwargs)
+
+
+def native_sigmas(model_sampling, scheduler, steps, denoise=1.0, sampler=None, *, size=None, p=None, hires=False, fix_steps=None):
     import comfy.samplers
 
-    model_sampling = copy.deepcopy(model_sampling).to("cpu")
+    if scheduler not in ("flux2", "flow_match"):
+        model_sampling = copy.deepcopy(model_sampling).to("cpu")
     discard_penultimate = sampler in comfy.samplers.KSampler.DISCARD_PENULTIMATE_SIGMA_SAMPLERS
+    override = None
+    if scheduler == "flow_match":
+        from modules import shared
+
+        override = getattr(p, "sampler_noise_scheduler_override", None)
+        if p is not None and getattr(shared.opts, "always_discard_next_to_last_sigma", False) and not discard_penultimate:
+            discard_penultimate = True
+            p.extra_generation_params["Discard penultimate sigma"] = True
 
     def calculate(n):
         if discard_penultimate:
             n += 1
-        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, n)
+        if override is not None:
+            sigmas = override(n)
+        elif scheduler == "flux2":
+            from modules.sd_schedulers import flux2_scheduler
+            sigmas = flux2_scheduler(n, *(size or ()))
+        elif scheduler == "flow_match":
+            from modules.sd_schedulers import flow_match_scheduler
+            sigmas = flow_match_scheduler(n, model_sampling, p=p, hires=hires)
+        else:
+            sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, n)
         if discard_penultimate:
             sigmas = torch.cat([sigmas[:-2], sigmas[-1:]])
         return sigmas
@@ -171,7 +227,11 @@ def native_sigmas(model_sampling, scheduler, steps, denoise=1.0, sampler=None):
         return calculate(steps)
     if denoise <= 0.0:
         return torch.FloatTensor([])
-    return calculate(int(steps / denoise))[-(steps + 1):]
+    if use_img2img_fix_steps(p=p, hires=hires, fix_steps=fix_steps):
+        return calculate(int(steps / denoise))[-(steps + 1):]
+    sigmas = calculate(steps)
+    t_enc = int(min(denoise, 0.999) * steps)
+    return sigmas[max(0, len(sigmas) - t_enc - 2):]
 
 
 def rescale_zero_terminal_snr_abar(alphas_cumprod):

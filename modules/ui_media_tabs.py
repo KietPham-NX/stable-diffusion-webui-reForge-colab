@@ -106,7 +106,7 @@ def players(found, index=0):
         return gr.update(), gr.update()
     video = videos[index] if index < len(videos) else None
     audio = audios[index] if index < len(audios) else None
-    return gr.update(value=video, visible=video is not None), gr.update(value=audio, visible=audio is not None)
+    return ui_common.video_player(video), gr.update(value=audio, visible=audio is not None)
 
 
 def selected_media(tabname):
@@ -438,8 +438,8 @@ def create_tab(tabname):
                         with FormRow():
                             if tabname == 'video':
                                 with gr.Column(elem_id=f"{tabname}_column_size", scale=4):
-                                    width = gr.Slider(minimum=64, maximum=2048, step=8, label="Width", value=512, elem_id=f"{tabname}_width")
-                                    height = gr.Slider(minimum=64, maximum=2048, step=8, label="Height", value=512, elem_id=f"{tabname}_height")
+                                    width = gr.Slider(minimum=64, maximum=2048, step=family_controls.resolution_step(), label="Width", value=512, elem_id=f"{tabname}_width")
+                                    height = gr.Slider(minimum=64, maximum=2048, step=family_controls.resolution_step(), label="Height", value=512, elem_id=f"{tabname}_height")
 
                                 with gr.Column(elem_id=f"{tabname}_dimensions_row", scale=1, elem_classes="dimensions-tools"):
                                     res_switch_btn = ToolButton(value=ui.switch_values_symbol, elem_id=f"{tabname}_res_switch_btn", tooltip="Switch width/height")
@@ -450,8 +450,7 @@ def create_tab(tabname):
                                     batch_count, batch_size = batch_sliders(tabname)
 
                     elif category == "cfg":
-                        with gr.Row():
-                            cfg_scale = gr.Slider(minimum=0.0, maximum=30.0, step=0.1, label='CFG Scale', value=7.0, elem_id=f"{tabname}_cfg_scale")
+                        cfg_row = gr.Row(elem_id=f"{tabname}_cfg_row", equal_height=False)
 
                     elif category == "accordions":
                         with gr.Row(elem_id=f"{tabname}_accordions", elem_classes="accordions", equal_height=False):
@@ -475,11 +474,15 @@ def create_tab(tabname):
                     if category not in {"accordions"}:
                         runner.setup_ui_for_section(category)
 
+                with cfg_row:
+                    cfg_scale = gr.Slider(minimum=0.0, maximum=30.0, step=0.1, label='CFG Scale', value=7.0, min_width=210, elem_id=f"{tabname}_cfg_scale")
+                    family_controls.render_guidance(runner)
+
                 tab.extra_extensions_choices = _create_extra_extensions_ui(tabname)
 
             output_panel = ui_common.create_output_panel(tabname, _tab_outdir(tabname), toprow, send_to=('txt2img', 'img2img', 'inpaint', 'extras', '3d') if tabname == 'video' else False)
             output_panel.generation_info_button.click(fn=selected_media(tabname), _js="function(x, y){ return [x, selected_gallery_index()] }", inputs=[output_panel.generation_info, output_panel.infotext],
-                                                      outputs=[output_panel.video, output_panel.audio], show_progress=False)
+                                                      outputs=[output_panel.video, output_panel.audio], show_progress=False, trigger_mode="always_last")
             output_panel.save.click(
                 fn=call_queue.wrap_gradio_call_no_job(lambda js_data, _a, _b, idx, t=tabname: save_media(t, js_data, False, idx)),
                 _js="(x, y, z, w) => [x, y, z, selected_gallery_index()]",

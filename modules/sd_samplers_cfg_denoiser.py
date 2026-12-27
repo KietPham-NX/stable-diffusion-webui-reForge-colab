@@ -64,15 +64,18 @@ class CFGDenoiser(torch.nn.Module):
         self._refiner_cfg_scale = None
         self._refiner_cfg_applied = False
         self._refiner_stage_done = False
+        self._cached_base_mo_refs = None
+        self._cached_base_mo = None
+        self._cached_blend_masks = None
+        from modules_forge import sampling_host
+        self._row_conds_cache = sampling_host.RowCondsPassCache()
 
     @property
     def inner_model(self):
         raise NotImplementedError()
 
     def combine_denoised(self, x_out, conds_list, uncond, cond_scale):
-        denoised_uncond = x_out[-x_out.shape[0]:]
-        denoised = torch.clone(denoised_uncond)
-        return denoised
+        return x_out
 
     def combine_denoised_for_edit_model(self, x_out, cond_scale):
         out_cond, out_img_cond, out_uncond = x_out.chunk(3)
@@ -163,7 +166,9 @@ class CFGDenoiser(torch.nn.Module):
                 if selected is not None:
                     cond, uncond = selected
         cond_composition, cond = prompt_parser.reconstruct_multicond_batch(cond, self.step)
-        if isinstance(uncond, prompt_parser.MulticondLearnedConditioning) or hasattr(uncond, 'batch'):
+        if uncond is None:
+            uncond_composition, uncond = None, None
+        elif isinstance(uncond, prompt_parser.MulticondLearnedConditioning) or hasattr(uncond, 'batch'):
             uncond_composition, uncond = prompt_parser.reconstruct_multicond_batch(uncond, self.step)
         else:
             uncond_composition, uncond = None, prompt_parser.reconstruct_cond_batch(uncond, self.step)
@@ -174,11 +179,22 @@ class CFGDenoiser(torch.nn.Module):
         def apply_blend(current_latent, noisy_initial_latent=None):
             if noisy_initial_latent is None:
                 noisy_initial_latent = self.init_latent
-            if noisy_initial_latent is not None and noisy_initial_latent.device != current_latent.device:
-                noisy_initial_latent = noisy_initial_latent.to(current_latent.device)
-            nmask = self.nmask.to(current_latent.device) if self.nmask.device != current_latent.device else self.nmask
-            mask = self.mask.to(current_latent.device) if self.mask.device != current_latent.device else self.mask
-            blended_latent = current_latent * nmask + noisy_initial_latent * mask
+            if noisy_initial_latent is not None and (noisy_initial_latent.device != current_latent.device or noisy_initial_latent.dtype != current_latent.dtype):
+                noisy_initial_latent = noisy_initial_latent.to(device=current_latent.device, dtype=current_latent.dtype)
+            cached_bm = self._cached_blend_masks
+            if (
+                cached_bm is not None
+                and cached_bm[0] is self.nmask
+                and cached_bm[1] is self.mask
+                and cached_bm[2] == current_latent.device
+                and cached_bm[3] == current_latent.dtype
+            ):
+                nmask, mask = cached_bm[4]
+            else:
+                nmask = self.nmask.to(device=current_latent.device, dtype=current_latent.dtype) if (self.nmask.device != current_latent.device or self.nmask.dtype != current_latent.dtype) else self.nmask
+                mask = self.mask.to(device=current_latent.device, dtype=current_latent.dtype) if (self.mask.device != current_latent.device or self.mask.dtype != current_latent.dtype) else self.mask
+                self._cached_blend_masks = (self.nmask, self.mask, current_latent.device, current_latent.dtype, (nmask, mask))
+            blended_latent = torch.lerp(noisy_initial_latent, current_latent, nmask)
 
             if self.p.scripts is not None:
                 from modules import scripts
@@ -197,7 +213,7 @@ class CFGDenoiser(torch.nn.Module):
         cfg_denoiser_callback(denoiser_params)
 
         # Initialize skip_uncond
-        skip_uncond = False
+        skip_uncond = uncond is None
 
         # NGMS logic
 
@@ -226,29 +242,61 @@ class CFGDenoiser(torch.nn.Module):
         # Implement padding logic
         self.padded_cond_uncond = False
         self.padded_cond_uncond_v0 = False
-        if shared.opts.pad_cond_uncond_v0 and cond.shape[1] != uncond.shape[1]:
+        if uncond is not None and shared.opts.pad_cond_uncond_v0 and cond.shape[1] != uncond.shape[1]:
             cond, uncond = self.pad_cond_uncond_v0(cond, uncond)
-        elif shared.opts.pad_cond_uncond and cond.shape[1] != uncond.shape[1]:
+        elif uncond is not None and shared.opts.pad_cond_uncond and cond.shape[1] != uncond.shape[1]:
             cond, uncond = self.pad_cond_uncond(cond, uncond)
 
-        model = self.inner_model.inner_model.forge_objects.unet.model
-        control = self.inner_model.inner_model.forge_objects.unet.controlnet_linked_list
-        extra_concat_condition = self.inner_model.inner_model.forge_objects.unet.extra_concat_condition
-        model_options = dict(self.inner_model.inner_model.forge_objects.unet.model_options)
-        if kwargs.get('model_options', None):
-            model_options.update(kwargs['model_options'])
-        transformer_options = dict(model_options.get("transformer_options", {}))
-        transformer_options["wrappers"] = merge_nested_dicts(transformer_options.get("wrappers", {}), self.inner_model.inner_model.forge_objects.unet.wrappers)
-        transformer_options["callbacks"] = merge_nested_dicts(transformer_options.get("callbacks", {}), self.inner_model.inner_model.forge_objects.unet.callbacks)
-        if self.sample_sigmas is not None:
-            transformer_options["sample_sigmas"] = self.sample_sigmas
-        model_options["transformer_options"] = transformer_options
-        model_options["sampler_pre_cfg_function"] = list(model_options.get("sampler_pre_cfg_function", [])) + [forge_sampler.edit_strength_pre_cfg]
-        if opts.epsilon_scaling_enabled:
-            model_options["sampler_post_cfg_function"] = list(model_options.get("sampler_post_cfg_function", [])) + [forge_sampler.epsilon_scaling_post_cfg]
+        unet_obj = self.inner_model.inner_model.forge_objects.unet
+        model = unet_obj.model
+        control = unet_obj.controlnet_linked_list
+        extra_concat_condition = unet_obj.extra_concat_condition
+        kw_mo = kwargs.get('model_options', None)
+        eps_scaling = bool(opts.epsilon_scaling_enabled)
+        base_mo_refs = (unet_obj, unet_obj.model_options, unet_obj.wrappers, unet_obj.callbacks, kw_mo, self.sample_sigmas)
+        base_mo_meta = (
+            len(unet_obj.model_options),
+            len(unet_obj.wrappers),
+            len(unet_obj.callbacks),
+            len(kw_mo) if kw_mo else 0,
+            eps_scaling,
+        )
+        if (
+            self._cached_base_mo_refs is not None
+            and self._cached_base_mo is not None
+            and self._cached_base_mo_refs[1] == base_mo_meta
+            and all(a is b for a, b in zip(self._cached_base_mo_refs[0], base_mo_refs))
+        ):
+            base_mo, base_to, base_pre, base_post = self._cached_base_mo
+            model_options = dict(base_mo)
+            model_options["transformer_options"] = dict(base_to)
+            model_options["sampler_pre_cfg_function"] = list(base_pre)
+            if base_post is not None:
+                model_options["sampler_post_cfg_function"] = list(base_post)
+        else:
+            model_options = dict(unet_obj.model_options)
+            if kw_mo:
+                model_options.update(kw_mo)
+            transformer_options = dict(model_options.get("transformer_options", {}))
+            transformer_options["wrappers"] = merge_nested_dicts(transformer_options.get("wrappers", {}), unet_obj.wrappers)
+            transformer_options["callbacks"] = merge_nested_dicts(transformer_options.get("callbacks", {}), unet_obj.callbacks)
+            if self.sample_sigmas is not None:
+                transformer_options["sample_sigmas"] = self.sample_sigmas
+            model_options["transformer_options"] = transformer_options
+            pre_fns = list(model_options.get("sampler_pre_cfg_function", [])) + [forge_sampler.edit_strength_pre_cfg]
+            model_options["sampler_pre_cfg_function"] = pre_fns
+            post_fns = None
+            if eps_scaling:
+                post_fns = list(model_options.get("sampler_post_cfg_function", [])) + [forge_sampler.epsilon_scaling_post_cfg]
+                model_options["sampler_post_cfg_function"] = post_fns
+            self._cached_base_mo_refs = (base_mo_refs, base_mo_meta)
+            self._cached_base_mo = (dict(model_options), dict(transformer_options), list(pre_fns), list(post_fns) if post_fns is not None else None)
+        model_options["_reforge_row_conds_cache"] = self._row_conds_cache
         seed = self.p.seeds[0]
 
-        if uncond_composition is not None and len(denoiser_params.text_uncond) == len(uncond):
+        if denoiser_params.text_uncond is None:
+            uncond_patched = []
+        elif uncond_composition is not None and len(denoiser_params.text_uncond) == len(uncond):
             uncond_patched = forge_sampler.cond_from_a1111_to_patched_ldm_weighted(denoiser_params.text_uncond, uncond_composition)
             if any('_batch_row' in c for c in uncond_patched):
                 for r in range(x.shape[0]):
@@ -336,7 +384,16 @@ class CFGDenoiser(torch.nn.Module):
                 if skip_uncond:
                     return sampling_function(model, x_, sigma_, None, cond_patched, 1.0, model_options_, seed_)
                 return sampling_function(model, x_, sigma_, uncond_patched, cond_patched, cond_scale, model_options_, seed_)
-            denoised = comfy.patcher_extension.WrapperExecutor.new_class_executor(_predict_noise, self, predict_wrappers).execute(x, sigma, model_options, seed)
+            had_self_mo = hasattr(self, "model_options")
+            prev_self_mo = getattr(self, "model_options", None)
+            self.model_options = model_options
+            try:
+                denoised = comfy.patcher_extension.WrapperExecutor.new_class_executor(_predict_noise, self, predict_wrappers).execute(x, sigma, model_options, seed)
+            finally:
+                if had_self_mo:
+                    self.model_options = prev_self_mo
+                else:
+                    delattr(self, "model_options")
         elif skip_uncond:
             # Only use the conditional input when skipping unconditional
             denoised = sampling_function(model, x, sigma, None, cond_patched, 1.0, model_options, seed)

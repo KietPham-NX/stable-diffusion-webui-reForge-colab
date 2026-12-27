@@ -1,7 +1,8 @@
 setuptools>=77.0.3,<81
 GitPython
 pillow<11; python_version < "3.13"
-pillow>=11.3.0,<12; python_version >= "3.13"
+pillow>=11.3.0,<12; python_version >= "3.13" and python_version < "3.15"
+pillow>=13.0.0,<14; python_version >= "3.15"
 accelerate
 av
 blendmodes
@@ -26,7 +27,7 @@ numpy>=2,<3; python_version >= "3.13"
 omegaconf
 open-clip-torch
 piexif
-protobuf==3.20.0
+protobuf>=3.20.0
 psutil
 pydantic>=2.11.10,<3.0
 pydantic-core>=2.45.0
@@ -45,7 +46,7 @@ torch
 torchdiffeq
 torchsde
 transformers>=5.20.0,<6.0
-pillow-avif-plugin>=1.4.6
+pillow-avif-plugin>=1.4.6; python_version < "3.13"
 albumentations
 diffusers>=0.40.0
 cachetools

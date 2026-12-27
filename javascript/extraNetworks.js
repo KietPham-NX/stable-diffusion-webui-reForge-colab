@@ -85,6 +85,8 @@ function setupExtraNetworksForTab(tabname) {
             var sortKeyDataField = "sort" + sortKey.charAt(0).toUpperCase() + sortKey.slice(1);
             var sortKeyStore = sortKey + "-" + sort_dir.dataset.sortdir + "-" + cards.length;
 
+            // A loading hint or an empty-state message is not a sortable card.
+            if (!parent || !cards.length) return;
             if (sortKeyStore == currentSort && !force) {
                 return;
             }
@@ -432,6 +434,7 @@ var globalPopupInner = null;
 function closePopup() {
     if (!globalPopup) return;
     globalPopup.style.display = "none";
+    globalPopupInner.firstElementChild?.dispatchEvent(new Event("popup-close"));
 }
 
 function popup(contents) {
@@ -640,7 +643,7 @@ function extraNetworksRefreshSingleCard(page, tabname, name) {
 }
 
 window.addEventListener("keydown", function(event) {
-    if (event.key == "Escape") {
+    if (event.key == "Escape" && !event.defaultPrevented) {
         closePopup();
     }
 });
@@ -659,3 +662,18 @@ function scheduleAfterScriptsCallbacks() {
 onUiLoaded(scheduleAfterScriptsCallbacks);
 
 uiAfterScriptsCallbacks.push(setupExtraNetworks);
+
+// A deferred checkpoint change can happen while the LoRA browser is already open.
+(function() {
+    let previous;
+    onOptionsChanged(() => {
+        const current = opts.lora_preset_filter ? JSON.stringify([opts.sd_model_checkpoint, opts.lora_show_all, opts.lora_hide_unknown_for_versions]) : null;
+        const changed = previous !== undefined && previous !== current;
+        previous = current;
+        if (!changed) return;
+        for (const tab of generationTabs) {
+            const cards = gradioApp().getElementById(tab + "_lora_cards");
+            if (cards?.getClientRects().length) gradioApp().getElementById(tab + "_sync_lora")?.click();
+        }
+    });
+})();

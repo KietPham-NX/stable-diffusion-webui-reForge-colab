@@ -129,6 +129,30 @@ def _run_native_checks(checks):
 
     by_name, family, calls, cpu_unet, hires_p = _make_native_stubs()
 
+    # Gradio calls ScriptFamily.setup before the selected checkpoint is loaded.
+    # A different model can still be resident during the first deferred request.
+    from modules import sd_models, shared
+    from modules.processing_scripts.family import ScriptFamily
+    from modules_forge import family_controls
+    script = ScriptFamily()
+    script.family = types.SimpleNamespace(names=['shift', 'variant', 'mu_by_resolution'])
+    prev = hires_p('Anima', 64, 64).sd_model
+    for name, variant, value in [('MOSSImage', None, 4.25), ('Krea2', 'raw', 1.1), ('Anima', None, 3.25)]:
+        choice = types.SimpleNamespace(filename=f'/models/{name}.safetensors', family=family[name])
+        with mock.patch.object(sd_models.model_data, 'sd_model', prev if name != 'Anima' else None), \
+                mock.patch.dict(sd_models.checkpoint_aliases, {name: choice}), \
+                mock.patch.dict(shared.opts.data, {'sd_checkpoint_load_mode': sd_models.LOAD_MODE_DEFERRED, 'sd_model_checkpoint': name}):
+            req = types.SimpleNamespace(override_settings={}, shift=None, mu_by_resolution=None, hr_shift=2.75)
+            script.setup(req, value, variant, False)
+            checks[f'first deferred {name} request retains manual base Shift/Mu and separate Hires Shift'] = (
+                req.shift == value and req.hr_shift == 2.75 and (name != 'Krea2' or req.mu_by_resolution is False)
+            )
+    with mock.patch.object(family_controls, 'classic_header_sampling_info', return_value={'prediction': 'v', 'ztsnr': False}):
+        stale = types.SimpleNamespace(sd_checkpoint_info=types.SimpleNamespace(filename='/old'), sampling_info={'prediction': 'flow', 'shift': 2.0})
+        req = types.SimpleNamespace(sd_model=stale, shift=None, ztsnr=None)
+        family_controls.setup_values(req, {'shift': 3.0, 'ztsnr': True}, (types.SimpleNamespace(filename='/new'), None, None))
+        checks['deferred classic sampling uses the target header, not the prior checkpoint'] = req.shift is None and req.ztsnr is True
+
     def toy_generate(p):
         calls.clear()
         buf = io.StringIO()
@@ -140,6 +164,15 @@ def _run_native_checks(checks):
     def flow_sigmas(name, shift_val, steps, denoise=1.0):
         u = model_advanced.model_sampling_sd3(cpu_unet(name), shift_val, multiplier=1.0)
         return [round(float(s), 6) for s in comfy.samplers.KSampler(u, steps=steps, device="cpu", sampler="euler", scheduler="simple", denoise=denoise).sigmas[:-1]]
+
+    from modules import sd_schedulers
+    p_flux2 = hires_p("MOSSImage", 96, 64, scheduler="Flux2", hr_scheduler="flux2")
+    actual, _ = toy_generate(p_flux2)
+    base_grid = sd_schedulers.flux2_scheduler(4, 32, 32)
+    hr_grid = sd_schedulers.flux2_scheduler(6, 96, 64)[-4:]
+    checks["Flux2 uses the actual resolution and full denoise grid of each native pass"] = (
+        actual == [round(float(s), 6) for grid in (base_grid, hr_grid) for s in grid[:-1]]
+    )
 
     # 1. Native Anima & MOSSImage flow: base shift=3.0 (MOSS default 5.0) / 4.0 (Anima default 3.0) + hr_shift=6.0 vs inherit hr_shift=None
     p_moss_ovr = hires_p("MOSSImage", 64, 64, shift=3.0, hr_shift=6.0)
@@ -579,6 +612,26 @@ def _run_ui_api_xyz_prompt_checks(checks):
 
     txt_tab = family_controls.tabs["txt2img"]
     txt_c = txt_tab.controls
+
+    def parents(component):
+        while component is not None:
+            yield getattr(component, 'elem_id', None)
+            component = getattr(component, 'parent', None)
+
+    def in_cfg_row(name, tab):
+        controls = tab.controls
+        for comp in (tab.cfg, controls.shift, controls.mu_by_resolution, controls.ztsnr):
+            if f"{name}_cfg_row" not in parents(comp):
+                return False
+            if sum(x["props"].get("elem_id") == comp.elem_id for x in cfg["components"]) != 1:
+                return False
+        return controls.names[:4] == ['variant', 'shift', 'mu_by_resolution', 'ztsnr']
+
+    checks["Each tab renders one set of guidance inputs next to CFG in the original Family argument order"] = (
+        all(in_cfg_row(name, tab) for name, tab in family_controls.tabs.items())
+        and all("txt2img_hires_fix_row_cfg" in parents(comp) for comp in
+                (txt_tab.hr_shift, txt_tab.hr_mu_by_resolution, txt_tab.hr_ztsnr))
+    )
     watched_vals = lambda ov=None: [(ov or {}).get(comp, getattr(comp, "value", None)) for comp in family_controls.watched]
 
     by_name = {c.__name__: c for c in comfy.supported_models.models}
@@ -859,6 +912,22 @@ def _run_ui_api_xyz_prompt_checks(checks):
     checks["POST /sdapi/v1/txt2img normalizes UI Hires sentinels on infotext and direct calls while preserving explicit overrides and rejecting invalid samplers"] = (
         hr_api_ok and len(hr_probe_records) == 2 * len(hr_cases)
     )
+
+    with TestClient(app_hr) as client, mock.patch.object(api, "process_images", _visit_hr_p):
+        sd_models.model_data.sd_model = anima_stub
+        try:
+            schedulers = client.get("/sdapi/v1/schedulers").json()
+            result = client.post("/sdapi/v1/txt2img", json={
+                "sampler_name": "Euler", "scheduler": "Flux2", "enable_hr": True,
+                "hr_scheduler": "Flux2", "save_images": False, "send_images": False,
+            })
+            checks["Flux2 is listed by the native API and accepted in both txt2img passes"] = (
+                any(s["name"] == "flux2" and s["label"] == "Flux2" for s in schedulers)
+                and result.status_code == 200 and result.json()["parameters"]["scheduler"] == "Flux2"
+                and hr_probe_records[-1]["hr_scheduler"] == "Flux2" and hr_probe_records[-1]["result"] == "ok"
+            )
+        finally:
+            sd_models.model_data.sd_model = None
 
     # 6e. XYZ grid axes
     xyz_mod = load_module("xyz_grid_hr_tested", "scripts", "xyz_grid.py")

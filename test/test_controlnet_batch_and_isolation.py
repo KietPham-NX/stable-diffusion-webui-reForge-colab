@@ -34,6 +34,71 @@ class _ListHandler(logging.Handler):
         self.records.append(record)
 
 
+def check_model_cache(checks, spec, cn_mod, shared):
+    key = "control_net_model_cache_size"
+    unit_count_key = "control_net_unit_count"
+    checks["ControlNet model cache defaults to five"] = cn_mod.cached_controlnet_loader.cache_info().maxsize == 5
+
+    with mock.patch.dict(shared.opts.data, {key: "0"}), mock.patch.dict(shared.opts.data_labels):
+        disabled = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(disabled)
+        disabled.on_ui_settings()
+        setting = shared.opts.data_labels[key]
+        slider = setting.component(value=shared.opts.data[key], **setting.component_args)
+        checks["ControlNet cache slider offers integer values from 0 to 10 and explains restart and zero"] = (
+            setting.default == 5
+            and (slider.minimum, slider.maximum, slider.step, slider.precision) == (0, 10, 1, 0)
+            and type(slider.value) is int and slider.value == 0
+            and "requires restart" in setting.comment_after
+            and "Set to 0" in setting.comment_after
+            and shared.opts.data_labels[unit_count_key].component_args == {"minimum": 1, "maximum": 10, "step": 1}
+        )
+
+        with mock.patch.object(disabled.model_dirs, "ensure_file_volume_available"), \
+             mock.patch.object(disabled.model_index, "control_file", return_value=None), \
+             mock.patch.object(disabled, "try_load_supported_control_model", side_effect=lambda filename: object()) as load:
+            first = disabled.load_control_model("a.safetensors", unet=None)
+            second = disabled.load_control_model("a.safetensors", unet=None)
+            checks["ControlNet cache at zero reloads the same file and retains no entries"] = (
+                first is not second
+                and load.call_args_list == [mock.call("a.safetensors")] * 2
+                and disabled.cached_controlnet_loader.cache_info() == (0, 2, 0, 0)
+            )
+
+        shared.opts.set(key, 2)
+        enabled = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(enabled)
+        with mock.patch.object(enabled.model_dirs, "ensure_file_volume_available"), \
+             mock.patch.object(enabled.model_index, "control_file", return_value=None), \
+             mock.patch.object(enabled, "try_load_supported_control_model", side_effect=lambda filename: object()) as load:
+            first = enabled.load_control_model("a.safetensors", unet=None)
+            enabled.load_control_model("b.safetensors", unet=None)
+            hit = enabled.load_control_model("a.safetensors", unet=None)
+            enabled.load_control_model("c.safetensors", unet=None)
+            enabled.load_control_model("b.safetensors", unet=None)
+            checks["ControlNet cache size applies on import and positive sizes preserve LRU reuse"] = (
+                disabled.cached_controlnet_loader.cache_info().maxsize == 0
+                and hit is first
+                and [call.args[0] for call in load.call_args_list] == ["a.safetensors", "b.safetensors", "c.safetensors", "b.safetensors"]
+                and enabled.cached_controlnet_loader.cache_info() == (1, 4, 2, 2)
+            )
+
+    with mock.patch.dict(shared.opts.data, {key: None}):
+        fallback = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fallback)
+        checks["Invalid ControlNet configuration gives a valid startup cache and slider value"] = (
+            fallback.cached_controlnet_loader.cache_info().maxsize == 5
+            and type(shared.opts.data[key]) is int and shared.opts.data[key] == 5
+        )
+
+    normalize = cn_mod._normalize_model_cache_size
+    invalid_values = (False, True, -1, 11, 1.5, float("inf"), float("nan"), "", "wrong", "1.5", [], {})
+    checks["ControlNet cache normalizes legacy values and rejects invalid ones"] = (
+        normalize(0.0) == 0 and normalize(" 10 ") == 10 and normalize(7.0) == 7
+        and all(type(normalize(value)) is int and normalize(value) == 5 for value in invalid_values)
+    )
+
+
 def run_checks() -> dict[str, bool]:
     import numpy as np
     import torch
@@ -46,7 +111,7 @@ def run_checks() -> dict[str, bool]:
             sys.path.insert(0, p)
 
     from lib_controlnet import external_code, global_state, infotext as cn_infotext, utils as cn_utils
-    from lib_controlnet.controlnet_ui.controlnet_ui_group import ControlNetUiGroup
+    from lib_controlnet.controlnet_ui.controlnet_ui_group import A1111Context, ControlNetUiGroup
     from lib_controlnet.enums import InputMode
 
     cn_path = os.path.join(CN_ROOT, "scripts", "controlnet.py")
@@ -55,6 +120,7 @@ def run_checks() -> dict[str, bool]:
     spec.loader.exec_module(cn_mod)
 
     checks: dict[str, bool] = {}
+    check_model_cache(checks, spec, cn_mod, shared)
 
     class DummyPrep:
         name = "dummy_prep"
@@ -419,6 +485,14 @@ def run_checks() -> dict[str, bool]:
         def select(self, fn=None, inputs=None, outputs=None, **kwargs):
             self.fn = fn
             self.outputs = outputs
+
+    media_ctx = A1111Context()
+    media_ctx.set_component(types.SimpleNamespace(elem_id="video_generate"))
+    pending = not media_ctx.media_ready("video")
+    media_ctx.set_component(types.SimpleNamespace(elem_id="video_width"))
+    pending = pending and not media_ctx.media_ready("video")
+    media_ctx.set_component(types.SimpleNamespace(elem_id="video_height"))
+    checks["ControlNet waits for both video dimensions when UI sections are reordered"] = pending and media_ctx.media_ready("video")
 
     fake_ui_group = types.SimpleNamespace(
         upload_tab=_DummyTab(),

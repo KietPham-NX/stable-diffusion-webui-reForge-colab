@@ -63,16 +63,18 @@ def dynamic_dims_hook(family):
     # a hard mark raises when the model specializes the dim (Wan frames in its RoPE), a soft one recompiles
     mark = torch._dynamo.mark_dynamic if family is None else torch._dynamo.maybe_mark_dynamic
 
-    def mark_dims_dynamic(module, args):
-        if not dims or not args:
-            return
-        if ndim is list:
-            if isinstance(args[0], (list, tuple)):
-                for x in args[0]:
-                    if isinstance(x, torch.Tensor) and x.ndim in dims:
-                        mark(x, dims[x.ndim])
-        elif isinstance(args[0], torch.Tensor) and args[0].ndim == ndim:
-            mark(args[0], dims)
+    def mark_dims_dynamic(module, args, kwargs=None):
+        if dims and args:
+            if ndim is list:
+                if isinstance(args[0], (list, tuple)):
+                    for x in args[0]:
+                        if isinstance(x, torch.Tensor) and x.ndim in dims:
+                            mark(x, dims[x.ndim])
+            elif isinstance(args[0], torch.Tensor) and args[0].ndim == ndim:
+                mark(args[0], dims)
+        context = kwargs.get("context") if kwargs else (args[2] if len(args) > 2 else None)
+        if isinstance(context, torch.Tensor) and context.ndim == 3:
+            torch._dynamo.maybe_mark_dynamic(context, 1)
 
     return mark_dims_dynamic
 
@@ -252,8 +254,61 @@ def _clone_output(out):
     return out
 
 
+_DIFFUSION_CACHE_WRAPPER_KEYS = ("easycache", "forecast_cache")
+_NONRECURSIVE_DISABLED_CACHE: dict[object, object] = {}
+
+
+def _has_diffusion_cache_wrapper(transformer_options):
+    if not isinstance(transformer_options, dict):
+        return False
+    wrappers = transformer_options.get("wrappers")
+    if not isinstance(wrappers, dict):
+        return False
+    dm_wrappers = wrappers.get(WrappersMP.DIFFUSION_MODEL)
+    if not isinstance(dm_wrappers, dict):
+        return False
+    return any(dm_wrappers.get(key) for key in _DIFFUSION_CACHE_WRAPPER_KEYS)
+
+
+def _disable_cache_wrappers_nonrecursive(transformer_options):
+    wrappers = transformer_options.get("wrappers")
+    dm_wrappers = wrappers.get(WrappersMP.DIFFUSION_MODEL)
+    new_dm = dict(dm_wrappers)
+    changed = False
+    for key in _DIFFUSION_CACHE_WRAPPER_KEYS:
+        fns = new_dm.get(key)
+        if not fns:
+            continue
+        wrapped = []
+        for fn in fns:
+            disabled = _NONRECURSIVE_DISABLED_CACHE.get(fn)
+            if disabled is None:
+                disabled = torch.compiler.disable(fn, recursive=False)
+                _NONRECURSIVE_DISABLED_CACHE[fn] = disabled
+            wrapped.append(disabled)
+        new_dm[key] = wrapped
+        changed = True
+    if not changed:
+        return transformer_options
+    new_wrappers = dict(wrappers)
+    new_wrappers[WrappersMP.DIFFUSION_MODEL] = new_dm
+    new_topts = dict(transformer_options)
+    new_topts["wrappers"] = new_wrappers
+    return new_topts
+
+
+class _InnerForwardModule(torch.nn.Module):
+    def __init__(self, module, fn):
+        super().__init__()
+        self.module = module
+        self._fn = fn
+
+    def forward(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+
 class CompiledApplyModel:
-    def __init__(self, compiled, cudagraphs, mode=None, settings=None, static=False, emulate=False, source_model=None):
+    def __init__(self, compiled, cudagraphs, mode=None, settings=None, static=False, emulate=False, source_model=None, compile_kwargs=None, family=None):
         self.compiled = compiled
         self.cudagraphs = cudagraphs
         self.mode = mode
@@ -261,6 +316,9 @@ class CompiledApplyModel:
         self.static = static
         self.emulate = emulate
         self.source_model = source_model
+        self._compile_kwargs = compile_kwargs
+        self._family = family
+        self._compiled_inner = None
         self.eager_reason = None
         self.new_batch()
 
@@ -271,6 +329,47 @@ class CompiledApplyModel:
 
     def __deepcopy__(self, memo):
         return self
+
+    def _get_compiled_inner(self, actual_model):
+        if self._compiled_inner is not None:
+            return self._compiled_inner
+        if self._compile_kwargs is None or actual_model is None:
+            return None
+        orig_inner = getattr(actual_model, "_forward", None)
+        if not callable(orig_inner):
+            return None
+        inner_mod = _InnerForwardModule(actual_model, orig_inner)
+        compiled_inner = torch.compile(inner_mod, **self._compile_kwargs)
+        if not self.static:
+            compiled_inner.register_forward_pre_hook(dynamic_dims_hook(self._family), with_kwargs=True)
+        self._compiled_inner = compiled_inner
+        return compiled_inner
+
+    def _run_with_inner_compiled(self, executor, actual_model, compiled_inner, x, t, c_concat, c_crossattn, control, transformer_options, kwargs):
+        had_attr = "_forward" in actual_model.__dict__
+        prev = actual_model.__dict__.get("_forward")
+
+        def _restore():
+            if had_attr:
+                actual_model.__dict__["_forward"] = prev
+            else:
+                actual_model.__dict__.pop("_forward", None)
+
+        def _proxy(*a, **kw):
+            _restore()
+            try:
+                if self.cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
+                    return _clone_output(compiled_inner(*a, **kw))
+                return compiled_inner(*a, **kw)
+            finally:
+                actual_model.__dict__["_forward"] = _proxy
+
+        actual_model.__dict__["_forward"] = _proxy
+        try:
+            return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
+        finally:
+            _restore()
 
     def __call__(self, executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
         actual_model = getattr(executor.class_obj, "diffusion_model", None)
@@ -289,6 +388,13 @@ class CompiledApplyModel:
                 self.eager_reasons.append(reason)
             return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
         self.compiled_calls += 1
+        if _has_diffusion_cache_wrapper(transformer_options):
+            compiled_inner = self._get_compiled_inner(actual_model)
+            if compiled_inner is not None:
+                return self._run_with_inner_compiled(
+                    executor, actual_model, compiled_inner, x, t, c_concat, c_crossattn, control, transformer_options, kwargs
+                )
+            transformer_options = _disable_cache_wrappers_nonrecursive(transformer_options)
         original = comfy.utils.set_attr(executor.class_obj, "diffusion_model", self.compiled)
         try:
             if self.cudagraphs:
@@ -297,6 +403,45 @@ class CompiledApplyModel:
             return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
         finally:
             comfy.utils.set_attr(executor.class_obj, "diffusion_model", original)
+
+
+def _apply_inductor_tuning_options(options):
+    from torch._inductor import config as inductor_config
+
+    conv_env = os.environ.get("REFORGE_COMPILE_CONV_BACKENDS", "").strip()
+    if conv_env:
+        if hasattr(inductor_config, "max_autotune_conv_backends"):
+            options["max_autotune_conv_backends"] = conv_env.upper()
+    elif (
+        options.get("max_autotune")
+        and getattr(torch.version, "cuda", None)
+        and not getattr(torch.version, "hip", None)
+        and hasattr(inductor_config, "max_autotune_conv_backends")
+    ):
+        # Triton conv2d templates lose 2-10x to cuDNN on NVIDIA CUDA while wasting minutes of autotuning.
+        options.setdefault("max_autotune_conv_backends", "ATEN")
+
+    cpp_wrapper_env = os.environ.get("REFORGE_COMPILE_CPP_WRAPPER", "").strip().lower()
+    if cpp_wrapper_env in ("1", "true", "yes", "on") and hasattr(inductor_config, "cpp_wrapper"):
+        options["cpp_wrapper"] = True
+    elif cpp_wrapper_env in ("0", "false", "no", "off") and hasattr(inductor_config, "cpp_wrapper"):
+        options["cpp_wrapper"] = False
+
+    realize_env = os.environ.get("REFORGE_COMPILE_REALIZE_READS", "").strip()
+    if realize_env and hasattr(inductor_config, "realize_reads_threshold"):
+        try:
+            val = int(realize_env)
+        except ValueError:
+            logging.warning("torch.compile: ignoring invalid REFORGE_COMPILE_REALIZE_READS=%r", realize_env)
+        else:
+            if val > 0:
+                options["realize_reads_threshold"] = val
+            else:
+                logging.warning("torch.compile: ignoring non-positive REFORGE_COMPILE_REALIZE_READS=%r", realize_env)
+
+    gemm_env = os.environ.get("REFORGE_COMPILE_GEMM_BACKENDS", "").strip()
+    if gemm_env and hasattr(inductor_config, "max_autotune_gemm_backends"):
+        options["max_autotune_gemm_backends"] = gemm_env.upper()
 
 
 def compile_kwargs(cmd_args, sage, family=None):
@@ -327,6 +472,7 @@ def compile_kwargs(cmd_args, sage, family=None):
                     reason = "torch.compile CUDA graphs is off in Settings" if config.cudagraphs_setting else "--torch-compile-cudagraphs is not set"
                 logging.warning("torch.compile: CUDA graphs of %s are turned off because %s (triton.cudagraphs=False)", " and ".join(sources), reason)
             options["triton.cudagraphs"] = False
+        _apply_inductor_tuning_options(options)
     static = config.static
     print(f"torch.compile: {backend} backend, options {options}" + (", static shapes" if static else ""))
     options["guard_filter_fn"] = skip_step_guards
@@ -345,6 +491,98 @@ def dynamic_notice(cmd_args):
         print("torch.compile is on in Settings but the server runs with dynamic VRAM: --enable-dynamic-vram keeps it on, start the server without it to compile")
     else:
         print("torch.compile is on in Settings but the server runs with dynamic VRAM: start it with --disable-dynamic-vram (or --torch-compile) to compile")
+
+
+def install_malloc_graph_guard():
+    """Let Dynamo compile the model without tracing Comfy's native allocation recorder."""
+    import comfy.model_prefetch as prefetch
+
+    def eager_only(fn, skipped):
+        if getattr(fn, "_reforge_eager_allocations", False):
+            return fn
+
+        @functools.wraps(fn)
+        def guarded(*args, **kwargs):
+            if torch.compiler.is_compiling():
+                return skipped
+            return fn(*args, **kwargs)
+
+        guarded._reforge_eager_allocations = True
+        return guarded
+
+    # A stream resumed by Dynamo can be torch.Stream, without the CUDA handle
+    # required by aimdo. Skip both edges so an enclosing eager scope stays intact.
+    prefetch.malloc_graph_enabled = eager_only(prefetch.malloc_graph_enabled, False)
+    prefetch.malloc_graph_begin = eager_only(prefetch.malloc_graph_begin, None)
+    prefetch.malloc_graph_end = eager_only(prefetch.malloc_graph_end, None)
+    if not getattr(prefetch.prefetch_queue_pop, "_reforge_eager_allocations", False):
+        orig_pop = prefetch.prefetch_queue_pop
+
+        @functools.wraps(orig_pop)
+        def guarded_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False):
+            if torch.compiler.is_compiling():
+                if core is not None:
+                    core()
+                return
+            return orig_pop(queue, device, module, dtype=dtype, core=core, enable_graph=enable_graph, generator=generator, malloc_scope=malloc_scope, malloc_close_scope=malloc_close_scope)
+
+        guarded_pop._reforge_eager_allocations = True
+        prefetch.prefetch_queue_pop = guarded_pop
+
+
+def _fake_tensor_mode_active() -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    try:
+        return torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None
+    except Exception:
+        return False
+
+
+def install_comfy_kitchen_empty_tensor_guard(device=None) -> bool:
+    """Prevent comfy_kitchen._empty_cuda_tensor from caching FakeTensors during cold torch.compile."""
+    try:
+        import comfy_kitchen.backends.cuda as ck_cuda
+    except Exception:
+        return False
+    orig = getattr(ck_cuda, "_empty_cuda_tensor", None)
+    cache = getattr(ck_cuda, "_empty_cuda_tensors", None)
+    if orig is None or not isinstance(cache, dict):
+        return False
+
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if not getattr(orig, "_reforge_fake_safe", False):
+        @functools.wraps(orig)
+        def guarded_empty_cuda_tensor(dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+            if _fake_tensor_mode_active():
+                return torch.empty(0, dtype=dtype, device=dev)
+            key = (dev.type, dev.index, dtype)
+            empty = cache.get(key)
+            if empty is None or isinstance(empty, FakeTensor):
+                empty = torch.empty(0, dtype=dtype, device=dev)
+                if not isinstance(empty, FakeTensor):
+                    cache[key] = empty
+            return empty
+
+        guarded_empty_cuda_tensor._reforge_fake_safe = True
+        ck_cuda._empty_cuda_tensor = guarded_empty_cuda_tensor
+
+    # Evict any FakeTensor that may have been cached before the guard was installed.
+    for key in [k for k, v in list(cache.items()) if isinstance(v, FakeTensor)]:
+        cache.pop(key, None)
+
+    if device is not None and not _fake_tensor_mode_active():
+        try:
+            dev = torch.device(device)
+            if dev.type == "cuda" and torch.cuda.is_available():
+                if dev.index is None:
+                    dev = torch.device("cuda", torch.cuda.current_device())
+                for dt in (torch.bfloat16, torch.float16, torch.float32, torch.int8):
+                    ck_cuda._empty_cuda_tensor(dev, dt)
+        except Exception:
+            pass
+    return True
 
 
 def apply(unet, cmd_args, family=None):
@@ -366,6 +604,10 @@ def apply(unet, cmd_args, family=None):
     w4a8 = sorted({m.quant_format for m in unet.model.diffusion_model.modules() if QUANT_ALGOS.get(getattr(m, "quant_format", None), {}).get("comfy_tensor_layout") == "AsymW4A8Int8Layout"})
     if w4a8:
         logging.warning("torch.compile: %s weights cannot be compiled, the model runs without torch.compile", ", ".join(w4a8))
+        return
+    from modules_forge import sdnq_quant
+    if sdnq_quant.has_quantized_matmul_layers(unet):
+        logging.warning("torch.compile: SDNQ quantized matmul layers are not compiled yet; running eager without torch.compile (set SDNQ quantized matmul to disabled to compile eager-dequant SDNQ)")
         return
     import comfy.model_management
 
@@ -396,16 +638,28 @@ def apply(unet, cmd_args, family=None):
     else:
         torch._dynamo.config.cache_size_limit = RECOMPILE_LIMIT
     source_model = unet.get_model_object("diffusion_model")
+    install_malloc_graph_guard()
+    install_comfy_kitchen_empty_tensor_guard(getattr(unet, "load_device", None))
     compiled = torch.compile(source_model, **kwargs)
     static = kwargs["dynamic"] is False
     if not static:
-        compiled.register_forward_pre_hook(dynamic_dims_hook(family))
+        compiled.register_forward_pre_hook(dynamic_dims_hook(family), with_kwargs=True)
     unet.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, COMPILE_KEY)
     cudagraphs = kwargs["backend"] == "cudagraphs" or kwargs["options"].get("triton.cudagraphs", False)
     unet.add_wrapper_with_key(
         WrappersMP.APPLY_MODEL,
         COMPILE_KEY,
-        CompiledApplyModel(compiled, cudagraphs, effective_mode(cmd_args), settings_key(cmd_args, family), static, emulate is True, source_model=source_model),
+        CompiledApplyModel(
+            compiled,
+            cudagraphs,
+            effective_mode(cmd_args),
+            settings_key(cmd_args, family),
+            static,
+            emulate is True,
+            source_model=source_model,
+            compile_kwargs=kwargs,
+            family=family,
+        ),
     )
 
 

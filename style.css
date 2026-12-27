@@ -130,6 +130,17 @@ div.compact{
     .gradio-dropdown ul.options li.item {
         padding: 0.05em 1.5em 0.05em 0.25em;
     }
+
+    /* Gradio 6 model menus. Leave the field itself and touch targets unchanged. */
+    .gradio-dropdown:is([id$="_checkpoint"], #video_model, #audio_model,
+        #setting_sd_text_encoder, #setting_sd_vae, #reforge_preset_inline_te,
+        #reforge_preset_inline_vae, #presets_editor_te, #presets_editor_vae)
+    ul.option-list li.item {
+        font-size: 0.93em;
+        line-height: 1.32;
+        padding: 0.12em 0.4em;
+        overflow-wrap: anywhere;
+    }
 }
 
 .gradio-dropdown ul.options li.item.selected {
@@ -222,6 +233,19 @@ div.gradio-container, .block.gradio-textbox, div.gradio-group, div.gradio-dropdo
     line-height: 1em;
     border-radius: 0.5em;
     padding: 0;
+}
+
+#txt2img_upscale[data-variants] {
+    flex: 0 0 auto !important;
+    min-width: max-content !important;
+    max-width: max-content;
+    padding-inline: 0.65em;
+}
+
+#txt2img_upscale[data-variants]::after {
+    content: "×" attr(data-variants);
+    margin-inline-start: 0.25em;
+    font: 600 0.8rem/1 system-ui, sans-serif;
 }
 
 .gradio-button.secondary-down{
@@ -445,6 +469,14 @@ div.form:has(> [id$=_subseed_show]) {
 .generate-box{
     position: relative;
 }
+/* Leave the second Interrupt click accessible even with stacked notices. */
+body:has(.generate-box-interrupt[style*="display: block"], .generate-box-interrupting[style*="display: block"]) .toast-wrap {
+    top: auto;
+    bottom: var(--size-3, 12px);
+    max-height: 40vh;
+    overflow-y: auto;
+}
+
 .gradio-button.generate-box-skip, .gradio-button.generate-box-interrupt, .gradio-button.generate-box-interrupting{
     position: absolute;
     width: 50%;
@@ -502,6 +534,11 @@ div#extras_scale_to_tab div.form{
     resize: auto;
     background: var(--panel-background-fill);
     z-index: 5;
+}
+
+/* Let the fixed canvas escape the editor's stacking context above Gradio labels and counters. */
+:is(#img2img_sketch, #img2maskimg, #inpaint_sketch):has(.forge-canvas-maximized) {
+    z-index: auto;
 }
 
 .image-buttons, .image-buttons > .form{
@@ -569,9 +606,46 @@ div.toprow-compact-tools{
     background: none;
 }
 #quicksettings > div.gradio-dropdown{
-    min-width: 16em !important;
+    min-width: min(14em, 100%) !important;
     max-width: 30em;
-    flex: 1 1 20em;
+    flex: 1 1 14em;
+}
+
+#quicksettings > .quicksetting-with-refresh {
+    align-items: flex-end;
+    flex-wrap: nowrap;
+    gap: 0.5em;
+    min-width: min(16em, 100%) !important;
+    max-width: 33em;
+    flex: 1 1 16em;
+}
+
+#quicksettings > .quicksetting-with-refresh:has(> #setting_sd_model_checkpoint) {
+    flex: 2 1 20em;
+    max-width: 43em;
+}
+
+#quicksettings > .quicksetting-with-refresh:has(> #setting_sd_text_encoder) {
+    flex-basis: 18em;
+    min-width: min(18em, 100%) !important;
+}
+
+#quicksettings .gradio-dropdown:not(.multiselect) .wrap-inner {
+    padding-inline-end: 2.4em;
+}
+
+#quicksettings .gradio-dropdown:not(.multiselect) .icon-wrap {
+    inset-inline-end: 0.6em;
+}
+
+#quicksettings .gradio-dropdown .wrap-inner input {
+    min-width: 0;
+    text-overflow: ellipsis;
+}
+
+#quicksettings .quicksetting-with-refresh > .gradio-dropdown {
+    flex: 1 1 0;
+    min-width: 0 !important;
 }
 
 #quicksettings #setting_sd_text_encoder .wrap-inner{
@@ -582,12 +656,78 @@ div.toprow-compact-tools{
 
 #quicksettings #setting_sd_text_encoder .token{
     max-width: 100%;
-    padding: 0.15em 0.45em;
+    padding: 0.09em 0.45em;
 }
 
 #quicksettings #setting_sd_text_encoder .token > span{
     white-space: normal;
     word-break: break-word;
+}
+
+/* Settings, Tabs */
+#settings_ui_tabs:has(.tab-layout.ready) :is(#setting_ui_tab_order, #setting_hidden_tabs) {
+    display: none !important;
+}
+
+#reforge_tab_layout .tab-layout {
+    max-width: 44rem;
+}
+
+#reforge_tab_layout ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+#reforge_tab_layout li, #reforge_tab_layout .tab-layout-toolbar, #reforge_tab_layout label {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    margin: 0;
+    padding: 0.2em;
+}
+
+#reforge_tab_layout li {
+    border-bottom: 1px solid var(--border-color-primary);
+    cursor: grab;
+}
+
+#reforge_tab_layout label {
+    flex: 1;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+
+#reforge_tab_layout label:has(:not(:checked)) {
+    opacity: 0.7;
+}
+
+#reforge_tab_layout .tab-layout-toolbar {
+    flex-wrap: wrap;
+    margin-block: 0.35em;
+}
+
+#reforge_tab_layout .tab-layout-grip {
+    color: var(--body-text-color-subdued);
+    font-size: 1.25em;
+}
+
+#reforge_tab_layout button {
+    min-width: 2.1em;
+    padding: 0.25em 0.55em;
+    border: 1px solid var(--block-border-color);
+    border-radius: 6px;
+    background: var(--button-secondary-background-fill);
+    color: var(--body-text-color);
+}
+
+#reforge_tab_layout button:disabled {
+    opacity: 0.35;
+}
+
+#reforge_tab_layout button:hover:not(:disabled), #reforge_tab_layout li.drag-target {
+    border-color: var(--color-accent);
+    color: var(--color-accent);
 }
 
 #settings{
@@ -745,6 +885,33 @@ table.popup-table .link{
 
 .settings-comment .info ol{
     margin: 0.4em 0 0.8em 1em;
+}
+
+/* Saved gallery files, including ZIPs. Keep Gradio's download links intact. */
+.gradio-file[id^="download_files_"] .file-preview-holder {
+    padding: 0;
+    margin: 0;
+}
+
+.gradio-file[id^="download_files_"] .file-preview {
+    padding: 0;
+    margin: 0;
+    border-spacing: 0;
+}
+
+.gradio-file[id^="download_files_"] .file-preview tr.file {
+    margin: 0;
+    padding: 0.25em 0.65em;
+    min-height: 2.35em;
+    align-items: center;
+}
+
+.gradio-file[id^="download_files_"] .file-preview td {
+    padding: 0.1em 0.25em;
+}
+
+.gradio-file[id^="download_files_"] .download-link {
+    white-space: nowrap;
 }
 
 #sysinfo_download a.sysinfo_big_link{
@@ -1404,12 +1571,48 @@ div.gradio-group.popup-dialog.preset-editor-popup, .popup-dialog.preset-editor-p
 
 .preset-popup-topbar {
     display: flex !important;
-    flex-wrap: nowrap !important;
-    align-items: center !important;
+    flex-wrap: wrap !important;
+    align-items: flex-end !important;
     justify-content: space-between !important;
     gap: 0.75em !important;
     padding-bottom: 0.6em;
     border-bottom: 1px solid var(--block-border-color);
+}
+
+#reforge_preset_inline_editor:not(.global-popup *, #reforge_preset_settings_mount *) {
+    display: none !important;
+}
+
+#reforge_preset_settings_mount {
+    max-width: 80rem;
+}
+
+#reforge_preset_quick_actions > button {
+    min-width: max-content !important;
+    white-space: nowrap;
+}
+
+#reforge_preset_active_tab {
+    min-width: 10em !important;
+}
+
+#reforge_preset_settings_mount #reforge_preset_inline_editor {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none;
+    padding: 0 !important;
+    overflow: visible;
+    border: none;
+}
+
+.global-popup #reforge_preset_active_tab,
+#reforge_preset_settings_mount #reforge_preset_inline_close {
+    display: none !important;
+}
+
+#reforge_preset_inline_select {
+    min-width: 12em !important;
+    max-width: 26em;
 }
 
 .preset-popup-topbar > .gradio-html {
@@ -1648,6 +1851,10 @@ div.block.input-accordion{
 
 }
 
+.flow-match-controls:not(.flow-match-active) {
+    display: none !important;
+}
+
 .input-accordion-extra{
     flex: 0 0 auto !important;
     margin: 0 0.5em 0 auto;
@@ -1674,10 +1881,17 @@ div.accordions > div.gradio-accordion .label-wrap span{
 
 div.accordions > div.gradio-accordion:has(> .label-wrap.open),
 div.accordions > div.input-accordion.input-accordion-open{
+    /* Keep collapsed headers together above the full-width panels. */
+    order: 1;
     flex: 1 1 100% !important;
     width: 100% !important;
     min-width: 100% !important;
     flex-flow: column;
+}
+
+/* Leave room for both Hires Mu and its resolution selector on wide layouts. */
+#txt2img_hires_fix_row_family:has(#txt2img_hr_mu_by_resolution) {
+    flex-grow: 2;
 }
 
 [id$="_family_defaults"] {
@@ -2245,19 +2459,49 @@ body.resizing .resize-handle {
     width: 100%;
 }
 
-#reforge_presets_bar {
+#quicksettings #reforge_presets_bar {
+    flex: 0 1 12em;
+    min-width: min(10em, 100%) !important;
+    max-width: 100%;
+    flex-wrap: nowrap;
     align-items: flex-end;
     gap: 0.5em;
-    margin-top: 0.25em;
 }
 
-#reforge_presets_bar > div.gradio-dropdown {
-    min-width: 14em !important;
+#reforge_preset_select {
+    flex: 1 1 0;
+    min-width: 0 !important;
 }
 
-#reforge_presets_bar > div.gradio-html {
-    align-self: center;
-    padding: 0 0.5em;
+/* Match the single-select field height independently of the icon font. */
+#quicksettings .gradio-button.tool {
+    flex: none;
+    min-width: 40px !important;
+    max-width: 40px;
+    height: 40px;
+}
+
+#reforge_preset_edit_btn {
+    font-size: 1.65em;
+}
+
+#reforge_preset_quick_actions {
+    align-items: flex-end;
+    gap: 0.5em;
+    padding-bottom: 0.6em;
+    border-bottom: 1px solid var(--block-border-color);
+}
+
+#reforge_preset_status:not(:has(.preset-status)) {
+    display: none;
+}
+
+@media (max-width: 820px) {
+    .preset-popup-topbar, .preset-popup-actions {
+        flex-wrap: wrap !important;
+        max-width: 100%;
+        justify-content: flex-start !important;
+    }
 }
 
 #reforge_presets_editor {
@@ -2342,6 +2586,51 @@ body.resizing .resize-handle {
     border-radius: 6px !important;
 }
 
+/* Keep the existing prompt IDs and the native resize handle in both layouts. */
+.gradio-container .prompts-scrollable .prompt textarea {
+    overflow-y: auto !important;
+    resize: vertical !important;
+    min-height: 4.5em;
+    max-height: 65vh !important;
+}
+
+/* Align the closed prompt header with its tools and the Generate button. */
+@media (min-width: 960px) {
+    [id$="_toprow"]:has(.prompt-panel > .label-wrap:not(.open)) {
+        display: grid !important;
+        grid-template-columns: minmax(0, 1fr) max-content minmax(10rem, 18rem) 14rem;
+        align-items: center;
+    }
+    [id$="_toprow"]:has(.prompt-panel > .label-wrap:not(.open)) [id$="_actions_column"] {
+        display: contents !important;
+    }
+    [id$="_toprow"]:has(.prompt-panel > .label-wrap:not(.open)) :is([id$="_prompt_container"], .generate-box, [id$="_tools"], [id$="_styles_row"]) {
+        min-width: 0 !important;
+    }
+    [id$="_toprow"]:has(.prompt-panel > .label-wrap:not(.open)) .generate-box {
+        order: 3;
+    }
+    [id$="_toprow"]:has(.prompt-panel > .label-wrap:not(.open)) .generate-box button {
+        min-height: 2.625rem !important;
+    }
+}
+
+#quicksettings_panel, .prompt-panel {
+    overflow: visible !important;
+}
+
+#quicksettings_panel .quicksettings-summary {
+    font-weight: normal;
+    font-size: 0.88em;
+    opacity: 0.8;
+    margin-inline-start: auto;
+    margin-inline-end: 0.7em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 65vw;
+}
+
 #reforge_presets_editor {
     border: 1px solid var(--block-border-color, rgba(255, 255, 255, 0.14)) !important;
     border-radius: 8px !important;
@@ -2418,4 +2707,9 @@ ul.options li.item[aria-selected="true"] .inner-item {
     visibility: visible !important;
     color: var(--color-accent, #f97316);
     font-weight: 700;
+}
+
+/* Keep the panel mounted for infotext, defaults and extensions. */
+.hide-inactive-refiner .reforge-refiner.input-accordion:has(.input-accordion-checkbox:not(:checked)){
+    display: none !important;
 }

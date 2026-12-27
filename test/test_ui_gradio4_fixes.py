@@ -312,8 +312,8 @@ function runGenerationParamsChecks(genParamsPath) {
         onAfterUiUpdate: (fn) => { afterUiUpdateCb = fn; },
         onElementMounted: (sel, fn) => { mountedCallbacks[sel] = fn; },
         MutationObserver: class {
-            constructor(cb) { modalObserverCb = cb; }
-            observe() {}
+            constructor(cb) { this.cb = cb; if (!modalObserverCb) modalObserverCb = cb; }
+            observe(target) { if (target === modalEl) modalObserverCb = this.cb; }
             disconnect() {}
         },
         requestAnimationFrame: (fn) => {
@@ -1600,6 +1600,15 @@ def ui_gradio4_checks():
         and ui_common.update_generation_info(gen_payload, "<p>old</p>", -2)[0] == "<p>old</p>"
     )
 
+    # A second thumbnail click must not be discarded while the previous
+    # gallery infotext request is still in flight.
+    with mock.patch("modules.scripts.scripts_txt2img", paste_field_names=[]), gr.Blocks() as gallery_demo:
+        ui_common.create_output_panel("txt2img", "", send_to=False)
+    updates = [fn for fn in gallery_demo.fns.values() if fn.fn is ui_common.update_generation_info]
+    checks["gallery infotext queues the last selection during an update"] = (
+        len(updates) == 1 and updates[0].trigger_mode == "always_last"
+    )
+
     # Grid main_infotext in processing.process_images_inner with n_iter=2, batch_size=1, enable_hr=True, wildcard main_prompt
     import contextlib
     import io
@@ -1611,6 +1620,7 @@ def ui_gradio4_checks():
     class _GridScriptRunner:
         def __init__(self, scripts_list):
             self.alwayson_scripts = scripts_list
+            self.scripts = scripts_list
 
         def process(self, p):
             for s in self.alwayson_scripts:

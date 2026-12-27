@@ -22,9 +22,15 @@ environment_whitelist = {
     "TORCH_COMMAND",
     "REQS_FILE",
     "XFORMERS_PACKAGE",
+    "TRITON_WINDOWS_PACKAGE",
+    "SAGEATTENTION_PACKAGE",
+    "FLASH_ATTN_PACKAGE",
     "CLIP_PACKAGE",
     "OPENCLIP_PACKAGE",
     "IGNORE_CMD_ARGS_ERRORS",
+    "USE_UV",
+    "UV_BIN",
+    "UV",
 }
 
 

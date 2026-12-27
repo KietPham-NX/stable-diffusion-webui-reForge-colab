@@ -83,6 +83,25 @@ def _preserve_gallery_item(item):
     return (kept, caption) if isinstance(item, tuple) and len(item) == 2 and caption is not None else kept
 
 
+def _gallery_sample_values(infotexts, values, label, default, first_sample=0):
+    sample_count = len(infotexts) - first_sample
+    if len(values) != sample_count:
+        values = [None] * sample_count
+    values = [None] * first_sample + list(values)
+    for i, infotext in enumerate(infotexts):
+        if values[i] is not None:
+            continue
+        if not infotext:
+            values[i] = default
+            continue
+        value = parse_generation_parameters(infotext, [], extract_styles=False).get(label, default)
+        try:
+            values[i] = type(default)(value)
+        except (TypeError, ValueError):
+            values[i] = default
+    return values
+
+
 def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery_index, generation_info, *args):
     if isinstance(gallery_index, str):
         gallery_index = int(gallery_index)
@@ -95,12 +114,15 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     assert 0 <= gallery_index < len(gallery), f'Bad image index: {gallery_index}'
 
     infotexts = geninfo.get("infotexts") or []
-    if len(gallery) > 1 and (gallery_index < first_image_index or gallery_index >= len(infotexts)):
+    if gallery_index < first_image_index or (
+        len(gallery) > 1 and (gallery_index >= len(infotexts) or infotexts[gallery_index] is None)
+    ):
         return gallery, generation_info, plaintext_to_html("Unable to upscale grid or control images."), ""
 
     p = txt2img_create_processing(id_task, request, *args, force_enable_hr=True)
-    p.batch_size = 1
-    p.n_iter = 1
+    if shared.opts.txt2img_upscale_single_batch:
+        p.batch_size = 1
+        p.n_iter = 1
     # txt2img_upscale attribute that signifies this is called by txt2img_upscale
     p.txt2img_upscale = True
 
@@ -110,10 +132,11 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     p.width = p.firstpass_image.width
     p.height = p.firstpass_image.height
 
-    infotext_entry = infotexts[gallery_index] if gallery_index < len(infotexts) else ""
-    parameters = parse_generation_parameters(infotext_entry, [])
-    p.seed = parameters.get('Seed', -1)
-    p.subseed = parameters.get('Variation seed', -1)
+    infotext_entry = infotexts[gallery_index] if gallery_index < len(infotexts) else None
+    parameters = parse_generation_parameters(infotext_entry or "", [], extract_styles=False)
+    if shared.opts.txt2img_upscale_same_seed:
+        p.seed = parameters.get('Seed', -1)
+        p.subseed = parameters.get('Variation seed', -1)
     if "Original Size" in parameters or (p.width, p.height) != (orig_width, orig_height):
         p.extra_generation_params["Original Size"] = parameters.get("Original Size", f"{orig_width}x{orig_height}")
 
@@ -122,30 +145,54 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     with closing(p):
         processed = modules.scripts.scripts_txt2img.run(p, *p.script_args)
 
-        if processed is None:
+        standard_processing = processed is None
+        if standard_processing:
+            p.do_not_save_grid = True
             processed = processing.process_images(p)
 
     shared.total_tqdm.clear()
+    html_info = plaintext_to_html(processed.info)
+    html_comments = plaintext_to_html(processed.comments, classname="comments")
 
-    new_gallery = []
-    new_infotexts = []
-    for i, item in enumerate(gallery):
-        if i == gallery_index:
-            if shared.opts.hires_button_gallery_inset:
-                new_gallery.append(_preserve_gallery_item(item))
-                if i < len(infotexts):
-                    new_infotexts.append(infotexts[i])
-            new_gallery.extend(processed.images)
-            new_infotexts.extend(processed.infotexts)
-        else:
-            new_gallery.append(_preserve_gallery_item(item))
-            if i < len(infotexts):
-                new_infotexts.append(infotexts[i])
-    if len(infotexts) > len(gallery):
-        new_infotexts.extend(infotexts[len(gallery):])
+    if not processed.images:
+        return gallery, generation_info, html_info, html_comments
+
+    insert = shared.opts.hires_button_gallery_inset
+    new_gallery = [
+        _preserve_gallery_item(item) if insert or i != gallery_index else item
+        for i, item in enumerate(gallery)
+    ]
+    position = slice(gallery_index + int(insert), gallery_index + 1)
+    new_gallery[position] = processed.images
+
+    new_infotexts = list(infotexts)
+    new_infotexts.extend([None] * (gallery_index + 1 - len(new_infotexts)))
+    source_infotexts = new_infotexts[first_image_index:len(gallery)]
+    output_infotexts = list(getattr(processed, "infotexts", None) or [])[:len(processed.images)]
+    output_infotexts.extend([None] * (len(processed.images) - len(output_infotexts)))
+    new_infotexts[position] = output_infotexts
     geninfo["infotexts"] = new_infotexts
 
-    return new_gallery, json.dumps(geninfo), plaintext_to_html(processed.info), plaintext_to_html(processed.comments, classname="comments")
+    sample_position = slice(position.start - first_image_index, position.stop - first_image_index)
+    output_first_sample = min(max(0, getattr(processed, "index_of_first_image", 0) or 0), len(output_infotexts))
+    for key, field, label, default in (
+        ("all_prompts", "prompt", "Prompt", ""),
+        ("all_negative_prompts", "negative_prompt", "Negative prompt", ""),
+        ("all_seeds", "seed", "Seed", -1),
+        ("all_subseeds", "subseed", "Variation seed", -1),
+    ):
+        values = _gallery_sample_values(source_infotexts, geninfo.get(key) or [], label, default)
+        output_values = getattr(processed, key, None) or []
+        if standard_processing and (shared.state.interrupted or shared.state.stopping_generation):
+            output_values = output_values[:len(output_infotexts) - output_first_sample]
+        output_values = _gallery_sample_values(
+            output_infotexts, output_values, label, default, output_first_sample,
+        )
+        values[sample_position] = output_values
+        geninfo[key] = values
+        geninfo[field] = values[0]
+
+    return new_gallery, json.dumps(geninfo), html_info, html_comments
 
 
 def txt2img_function(id_task: str, request: gr.Request, *args):

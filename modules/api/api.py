@@ -35,7 +35,7 @@ import piexif
 import piexif.helper
 from contextlib import closing
 from modules.progress import create_task_id, add_task_to_queue, start_task, finish_task, current_task
-from modules_forge import family_controls, media
+from modules_forge import family_controls, media, sdnq_quant
 
 CHECKPOINT_LOAD_OPTIONS = frozenset((
     *processing.role_options,
@@ -45,6 +45,10 @@ CHECKPOINT_LOAD_OPTIONS = frozenset((
     "sd_vae_dtype",
     "attention_kernel",
     "torch_compile",
+    *sdnq_quant.SETTINGS_KEYS,
+    "sdnq_attn_dtype",
+    "sdnq_attn_smooth_k",
+    "sdnq_attn_hadamard",
 ))
 
 ALWAYSON_SCRIPT_ALIASES = {
@@ -170,6 +174,103 @@ def decode_base64_to_image(encoding):
         return image
     except Exception as e:
         raise HTTPException(status_code=500, detail="Invalid encoded image") from e
+
+
+def _flow_match_options(values):
+    from modules_forge import flow_match
+
+    try:
+        return flow_match.exclusive(values)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _validate_stage_options(values):
+    if "moss_do_reference" in values and values["moss_do_reference"] not in family_controls.MOSS_REFERENCE_METHODS:
+        choices = ", ".join(family_controls.MOSS_REFERENCE_METHODS)
+        raise HTTPException(status_code=422, detail=f"moss_do_reference must be one of {choices}")
+    if "control_net_model_cache_size" in values:
+        size = values["control_net_model_cache_size"]
+        if type(size) not in (int, float) or not 0 <= size <= 10 or int(size) != size:
+            raise HTTPException(status_code=422, detail="control_net_model_cache_size must be an integer between 0 and 10")
+    if "video_container" in values and values["video_container"] not in media.VIDEO_CONTAINERS:
+        raise HTTPException(status_code=422, detail="video_container must be mp4 or mkv")
+    for key, maximum in (("token_merging_stride", 8), ("token_merging_downsample", 4)):
+        if key in values:
+            value = values[key]
+            if type(value) not in (int, float) or not 1 <= value <= maximum or int(value) != value:
+                raise HTTPException(status_code=422, detail=f"{key} must be an integer between 1 and {maximum}")
+    for key in ("token_merging_no_rand", "txt2img_upscale_single_batch", "klein_do_reference", "anima_do_reference",
+                "qwen21_do_reference", "krea2_do_reference"):
+        if key in values and not isinstance(values[key], bool):
+            raise HTTPException(status_code=422, detail=f"{key} must be a boolean")
+    if "refiner_lora_replacement" in values:
+        from modules_forge.refiner_loras import parse_rules
+        if not isinstance(values["refiner_lora_replacement"], str):
+            raise HTTPException(status_code=422, detail="Refiner LoRA rules must be text")
+        try:
+            parse_rules(values["refiner_lora_replacement"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid Refiner LoRA rules. {exc}") from exc
+
+
+def _validate_input_references(req):
+    """Check slot limits before decoding images or loading the requested checkpoint."""
+    count = len(getattr(req, "reference_images", None) or ())
+    recipes = getattr(req, "recipes", None) or {}
+    if count < 3 and "edit" not in recipes and "qwen21_edit" not in recipes:
+        return
+
+    settings = getattr(req, "override_settings", None) or {}
+    _, family, _ = family_controls.effective(settings)
+    cls = getattr(family, "cls", None)
+    limits = {
+        "QwenImage21": ("qwen21_edit", "qwen21_do_reference", 16),
+        "Krea2": ("qwen_edit_plus", "krea2_do_reference", 3),
+    }
+    if cls in limits:
+        recipe, option, maximum = limits[cls]
+        config = recipes.get(recipe, True)
+        if config is False or config is None:
+            return
+        if getattr(req, "init_images", None) and settings.get(option, getattr(shared.opts, option, False)):
+            count += 1
+        if count > maximum:
+            raise HTTPException(status_code=422, detail=f"{cls} accepts at most {maximum} reference images including the img2img input")
+        if recipe == "qwen21_edit" and "qwen21_edit" in recipes and config is not True:
+            resolution = config.get("resolution", 1024) if isinstance(config, dict) else config
+            if type(resolution) is not int or not 0 <= resolution <= 4096 or resolution % 32:
+                raise HTTPException(status_code=422, detail="qwen21_edit resolution must be 0 or a multiple of 32 up to 4096")
+    elif cls == "MOSSImage" and "edit" in recipes:
+        config = recipes["edit"]
+        if config is None or isinstance(config, bool):
+            return
+        args = config if isinstance(config, dict) else {"edit_format": config}
+        if "edit_format" in args and args["edit_format"] not in family_controls.MOSS_REFERENCE_METHODS[1:]:
+            raise HTTPException(status_code=422, detail="Invalid MOSS edit_format")
+        strength = args.get("image_strength", 1.0)
+        if type(strength) not in (int, float) or not 0 <= strength < float("inf"):
+            raise HTTPException(status_code=422, detail="MOSS image_strength must be a finite non-negative number")
+
+
+def _validate_sampling_request(req):
+    from modules_forge.flow_match import FLAGS, validate_schedules
+
+    if getattr(req, "override_settings", None):
+        req.override_settings = _flow_match_options(req.override_settings)
+        _validate_stage_options(req.override_settings)
+        if "control_net_model_cache_size" in req.override_settings:
+            raise HTTPException(status_code=422, detail="control_net_model_cache_size is a startup setting. Set it in /sdapi/v1/options and restart the server.")
+    _validate_input_references(req)
+    for prefix in ("", "hr_"):
+        _flow_match_options({key: getattr(req, prefix + key) for key in FLAGS if getattr(req, prefix + key, None) is not None})
+    try:
+        validate_schedules(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    rules = getattr(req, "refiner_lora_replacement", None)
+    if rules is not None:
+        _validate_stage_options({"refiner_lora_replacement": rules})
 
 
 def validate_family_request(req):
@@ -390,7 +491,8 @@ class Api:
         self.add_api_route("/sdapi/v1/interrogate", self.interrogateapi, methods=["POST"])
         self.add_api_route("/sdapi/v1/interrupt", self.interruptapi, methods=["POST"])
         self.add_api_route("/sdapi/v1/skip", self.skip, methods=["POST"])
-        self.add_api_route("/sdapi/v1/options", self.get_config, methods=["GET"], response_model=models.OptionsModel)
+        self.options_model = models.options_response_model()
+        self.add_api_route("/sdapi/v1/options", self.get_config, methods=["GET"], response_model=self.options_model)
         self.add_api_route("/sdapi/v1/options", self.set_config, methods=["POST"])
         self.add_api_route("/sdapi/v1/cmd-flags", self.get_cmd_flags, methods=["GET"], response_model=models.FlagsModel)
         self.add_api_route("/sdapi/v1/samplers", self.get_samplers, methods=["GET"], response_model=list[models.SamplerItem])
@@ -620,6 +722,9 @@ class Api:
         if 'camera_pose' not in set_fields and params.get('Camera pose') in family_hints.CAMERA_POSES:
             request.camera_pose = params['Camera pose']
 
+        from modules_forge.flow_match import read_infotext
+        read_infotext(request, params, set_fields)
+
         if 'recipes' not in set_fields:
             from modules_forge import native_pipeline
             request.recipes = native_pipeline.pasted_recipes(params) or request.recipes
@@ -654,6 +759,7 @@ class Api:
 
         infotext_script_args = {}
         self.apply_infotext(txt2imgreq, "txt2img", script_runner=script_runner, mentioned_script_args=infotext_script_args)
+        _validate_sampling_request(txt2imgreq)
 
         selectable_scripts, selectable_script_idx = self.get_selectable_script(txt2imgreq.script_name, script_runner)
         sampler, scheduler = sd_samplers.get_sampler_and_scheduler(txt2imgreq.sampler_name or txt2imgreq.sampler_index, txt2imgreq.scheduler)
@@ -727,6 +833,7 @@ class Api:
 
         infotext_script_args = {}
         self.apply_infotext(img2imgreq, "img2img", script_runner=script_runner, mentioned_script_args=infotext_script_args)
+        _validate_sampling_request(img2imgreq)
 
         selectable_scripts, selectable_script_idx = self.get_selectable_script(img2imgreq.script_name, script_runner)
         sampler, scheduler = sd_samplers.get_sampler_and_scheduler(img2imgreq.sampler_name or img2imgreq.sampler_index, img2imgreq.scheduler)
@@ -941,6 +1048,40 @@ class Api:
         import torch
         from modules_forge import sr_tools
 
+        def _parse_float(name: str, default: float, *, positive: bool = False, min_value: float | None = None) -> float:
+            if name not in req:
+                return default
+            raw = req[name]
+            if raw is None or isinstance(raw, bool):
+                raise HTTPException(status_code=422, detail=f"Invalid {name!r} field")
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid {name!r} field") from exc
+            if not math.isfinite(val):
+                raise HTTPException(status_code=422, detail=f"{name!r} must be a finite number")
+            if positive and val <= 0:
+                raise HTTPException(status_code=422, detail=f"{name!r} must be a positive finite number")
+            if min_value is not None and val < min_value:
+                raise HTTPException(status_code=422, detail=f"{name!r} must be >= {min_value}")
+            return val
+
+        def _parse_int(name: str, default: int, *, min_value: int | None = None) -> int:
+            if name not in req:
+                return default
+            raw = req[name]
+            if raw is None or isinstance(raw, bool):
+                raise HTTPException(status_code=422, detail=f"Invalid {name!r} field")
+            if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+                raise HTTPException(status_code=422, detail=f"Invalid {name!r} field")
+            try:
+                val = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid {name!r} field") from exc
+            if min_value is not None and val < min_value:
+                raise HTTPException(status_code=422, detail=f"{name!r} must be >= {min_value}")
+            return val
+
         tool = str(req.get("tool") or "").strip()
         supported = ("seedvr2", "sd_x4_upscaler", "relayvsr", "pid", "hunyuan15_sr", "supir")
         if tool not in supported:
@@ -965,12 +1106,7 @@ class Api:
             is_video = True
         elif image_b64 and isinstance(image_b64, str):
             src = [decode_base64_to_image(image_b64)]
-            try:
-                fps = float(req.get("fps") or media.FPS)
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=422, detail="Invalid 'fps' field") from exc
-            if not math.isfinite(fps) or fps <= 0:
-                raise HTTPException(status_code=422, detail="'fps' must be a positive finite number")
+            fps = _parse_float("fps", media.FPS, positive=True)
             is_video = False
         else:
             raise HTTPException(status_code=422, detail="Missing base64 'image' or 'video' field")
@@ -978,98 +1114,105 @@ class Api:
         model_path = req.get("model")
         out_tensor = None
 
+        if tool == "seedvr2":
+            tool_kwargs = dict(
+                model_path=model_path,
+                vae_path=req.get("vae_path"),
+                scale=_parse_float("scale", 2.0, positive=True),
+                max_resolution=_parse_int("max_resolution", 0, min_value=0),
+                color_correction=str(req.get("color_correction", "lab")),
+                steps=_parse_int("steps", 1, min_value=1),
+                cfg=_parse_float("cfg", 1.0, min_value=0.0),
+                seed=_parse_int("seed", 42),
+            )
+        elif tool == "sd_x4_upscaler":
+            tool_kwargs = dict(
+                model_path=model_path,
+                prompt=str(req.get("prompt", "")),
+                negative_prompt=str(req.get("negative_prompt", "")),
+                scale_ratio=_parse_float("scale_ratio", 4.0, positive=True),
+                noise_augmentation=_parse_float("noise_augmentation", 0.0, min_value=0.0),
+                steps=_parse_int("steps", 20, min_value=1),
+                cfg=_parse_float("cfg", 7.0, min_value=0.0),
+                sampler_name=str(req.get("sampler_name", "euler")),
+                scheduler=str(req.get("scheduler", "normal")),
+                seed=_parse_int("seed", 42),
+            )
+        elif tool == "pid":
+            tool_kwargs = dict(
+                model_path=model_path,
+                vae_path=req.get("vae_path"),
+                clip_path=req.get("clip_path"),
+                prompt=str(req.get("prompt", "")),
+                latent_format=str(req.get("latent_format", "flux")),
+                degrade_sigma=_parse_float("degrade_sigma", 0.0, min_value=0.0),
+                steps=_parse_int("steps", 4, min_value=1),
+                cfg=_parse_float("cfg", 1.0, min_value=0.0),
+                sampler_name=str(req.get("sampler_name", "euler")),
+                scheduler=str(req.get("scheduler", "simple")),
+                seed=_parse_int("seed", 42),
+            )
+        elif tool == "relayvsr":
+            tool_kwargs = dict(
+                model_path=model_path,
+                vae_path=req.get("vae_path"),
+                detail=_parse_float("detail", 1.0, min_value=0.0),
+                steps=_parse_int("steps", 1, min_value=1),
+                cfg=_parse_float("cfg", 1.0, min_value=0.0),
+                sampler_name=str(req.get("sampler_name", "euler")),
+                scheduler=str(req.get("scheduler", "simple")),
+                seed=_parse_int("seed", 42),
+            )
+        elif tool == "hunyuan15_sr":
+            tool_kwargs = dict(
+                model_path=model_path,
+                latent_upscaler_path=req.get("latent_upscaler_path"),
+                vae_path=req.get("vae_path"),
+                clip_paths=req.get("clip_paths"),
+                prompt=str(req.get("prompt", "")),
+                negative_prompt=str(req.get("negative_prompt", "")),
+                width=_parse_int("width", 0, min_value=0),
+                height=_parse_int("height", 0, min_value=0),
+                scale=_parse_float("scale", 2.0, positive=True),
+                noise_augmentation=_parse_float("noise_augmentation", 0.70, min_value=0.0),
+                steps=_parse_int("steps", 4, min_value=1),
+                cfg=_parse_float("cfg", 1.0, min_value=0.0),
+                sampler_name=str(req.get("sampler_name", "euler")),
+                scheduler=str(req.get("scheduler", "simple")),
+                seed=_parse_int("seed", 42),
+            )
+        else:
+            tool_kwargs = dict(
+                model_path=model_path,
+                base_checkpoint=req.get("base_checkpoint"),
+                prompt=str(req.get("prompt", "")),
+                negative_prompt=str(req.get("negative_prompt", "lowres, blurry, ugly")),
+                scale=_parse_float("scale", 2.0, positive=True),
+                strength_start=_parse_float("strength_start", 1.0, min_value=0.0),
+                strength_end=_parse_float("strength_end", 1.0, min_value=0.0),
+                restore_cfg=_parse_float("restore_cfg", 4.0, min_value=0.0),
+                restore_cfg_s_tmin=_parse_float("restore_cfg_s_tmin", 0.05, min_value=0.0),
+                steps=_parse_int("steps", 20, min_value=1),
+                cfg=_parse_float("cfg", 5.0, min_value=0.0),
+                sampler_name=str(req.get("sampler_name", "euler")),
+                scheduler=str(req.get("scheduler", "karras")),
+                seed=_parse_int("seed", 42),
+            )
+
         try:
             with self.queue_lock:
                 if tool == "seedvr2":
-                    primary, out_tensor, info = sr_tools.run_seedvr2(
-                        src,
-                        model_path=model_path,
-                        vae_path=req.get("vae_path"),
-                        scale=float(req.get("scale", 2.0)),
-                        max_resolution=int(req.get("max_resolution", 0)),
-                        color_correction=str(req.get("color_correction", "lab")),
-                        steps=int(req.get("steps", 1)),
-                        cfg=float(req.get("cfg", 1.0)),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, out_tensor, info = sr_tools.run_seedvr2(src, **tool_kwargs)
                 elif tool == "sd_x4_upscaler":
-                    primary, info = sr_tools.run_sd_x4_upscaler(
-                        src,
-                        model_path=model_path,
-                        prompt=str(req.get("prompt", "")),
-                        negative_prompt=str(req.get("negative_prompt", "")),
-                        scale_ratio=float(req.get("scale_ratio", 4.0)),
-                        noise_augmentation=float(req.get("noise_augmentation", 0.0)),
-                        steps=int(req.get("steps", 20)),
-                        cfg=float(req.get("cfg", 7.0)),
-                        sampler_name=str(req.get("sampler_name", "euler")),
-                        scheduler=str(req.get("scheduler", "normal")),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, info = sr_tools.run_sd_x4_upscaler(src, **tool_kwargs)
                 elif tool == "pid":
-                    primary, info = sr_tools.run_pid(
-                        src,
-                        model_path=model_path,
-                        vae_path=req.get("vae_path"),
-                        clip_path=req.get("clip_path"),
-                        prompt=str(req.get("prompt", "")),
-                        latent_format=str(req.get("latent_format", "flux")),
-                        degrade_sigma=float(req.get("degrade_sigma", 0.0)),
-                        steps=int(req.get("steps", 4)),
-                        cfg=float(req.get("cfg", 1.0)),
-                        sampler_name=str(req.get("sampler_name", "euler")),
-                        scheduler=str(req.get("scheduler", "simple")),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, info = sr_tools.run_pid(src, **tool_kwargs)
                 elif tool == "relayvsr":
-                    primary, out_tensor, info = sr_tools.run_relayvsr(
-                        src,
-                        model_path=model_path,
-                        vae_path=req.get("vae_path"),
-                        detail=float(req.get("detail", 1.0)),
-                        steps=int(req.get("steps", 1)),
-                        cfg=float(req.get("cfg", 1.0)),
-                        sampler_name=str(req.get("sampler_name", "euler")),
-                        scheduler=str(req.get("scheduler", "simple")),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, out_tensor, info = sr_tools.run_relayvsr(src, **tool_kwargs)
                 elif tool == "hunyuan15_sr":
-                    primary, out_tensor, info = sr_tools.run_hunyuan15_sr(
-                        src,
-                        model_path=model_path,
-                        latent_upscaler_path=req.get("latent_upscaler_path"),
-                        vae_path=req.get("vae_path"),
-                        clip_paths=req.get("clip_paths"),
-                        prompt=str(req.get("prompt", "")),
-                        negative_prompt=str(req.get("negative_prompt", "")),
-                        width=int(req.get("width", 0)),
-                        height=int(req.get("height", 0)),
-                        scale=float(req.get("scale", 2.0)),
-                        noise_augmentation=float(req.get("noise_augmentation", 0.70)),
-                        steps=int(req.get("steps", 4)),
-                        cfg=float(req.get("cfg", 1.0)),
-                        sampler_name=str(req.get("sampler_name", "euler")),
-                        scheduler=str(req.get("scheduler", "simple")),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, out_tensor, info = sr_tools.run_hunyuan15_sr(src, **tool_kwargs)
                 else:
-                    primary, info = sr_tools.run_supir(
-                        src,
-                        model_path=model_path,
-                        base_checkpoint=req.get("base_checkpoint"),
-                        prompt=str(req.get("prompt", "")),
-                        negative_prompt=str(req.get("negative_prompt", "lowres, blurry, ugly")),
-                        scale=float(req.get("scale", 2.0)),
-                        strength_start=float(req.get("strength_start", 1.0)),
-                        strength_end=float(req.get("strength_end", 1.0)),
-                        restore_cfg=float(req.get("restore_cfg", 4.0)),
-                        restore_cfg_s_tmin=float(req.get("restore_cfg_s_tmin", 0.05)),
-                        steps=int(req.get("steps", 20)),
-                        cfg=float(req.get("cfg", 5.0)),
-                        sampler_name=str(req.get("sampler_name", "euler")),
-                        scheduler=str(req.get("scheduler", "karras")),
-                        seed=int(req.get("seed", 42)),
-                    )
+                    primary, info = sr_tools.run_supir(src, **tool_kwargs)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1078,7 +1221,7 @@ class Api:
         video_out_b64 = None
         if is_video and out_tensor is not None:
             uint8_frames = (out_tensor.detach().cpu().float().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).numpy()
-            mp4_bytes = media.encode(media.MediaResult(kind="video", frames=uint8_frames, fps=float(fps)))
+            mp4_bytes = media.encode(media.MediaResult(kind="video", frames=uint8_frames, fps=float(fps), container="mp4"))
             video_out_b64 = base64.b64encode(mp4_bytes).decode("ascii")
 
         return {
@@ -1317,14 +1460,36 @@ class Api:
 
         # as pydantic 1 answered: the values of opts.data go through the model, the other options keep their default as
         # it is, where pydantic 2 would write the int default of a float option as a float
-        values = models.OptionsModel.model_validate(options)
-        return JSONResponse(jsonable_encoder({k: getattr(values, k) if k in values.model_fields_set else field.default for k, field in models.OptionsModel.model_fields.items()}))
+        values = self.options_model.model_validate(options)
+        return JSONResponse(jsonable_encoder({k: getattr(values, k) if k in values.model_fields_set else field.default for k, field in self.options_model.model_fields.items()}))
 
     def set_config(self, req: dict[str, Any]):
+        from modules.call_queue import manual_model_selection
+        with manual_model_selection(req):
+            return Api._set_config(req)
+
+    @staticmethod
+    def _set_config(req):
+        req = _flow_match_options(req)
+        _validate_stage_options(req)
+        if "control_net_model_cache_size" in req:
+            req = {**req, "control_net_model_cache_size": int(req["control_net_model_cache_size"])}
         for k, v in req.items():
             if k not in shared.opts.data_labels:
                 raise HTTPException(status_code=422, detail=f"Unknown option: {k}")
             info = shared.opts.data_labels[k]
+            if k in ("strip_whitespaces", "sdxl_zero_neg", "video_player_auto") and not isinstance(v, bool):
+                raise HTTPException(status_code=422, detail=f"{k} must be a boolean")
+            if k == "alpha_threshold" and (type(v) not in (int, float) or not 0 <= v <= 255 or int(v) != v):
+                raise HTTPException(status_code=422, detail="alpha_threshold must be an integer between 0 and 255")
+            if k == "video_profile" and v not in media.VIDEO_PROFILES:
+                raise HTTPException(status_code=422, detail="video_profile must be Automatic, baseline, main or high")
+            if k == "reference_max_side":
+                from modules_forge.qwen21 import reference_side_limit
+                try:
+                    reference_side_limit(v)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
             if k == "sd_model_checkpoint" and v is not None and not isinstance(v, str):
                 raise HTTPException(status_code=422, detail="sd_model_checkpoint must be a string")
             if hasattr(info, "default") and info.default is not None and not shared.opts.same_type(v, info.default):

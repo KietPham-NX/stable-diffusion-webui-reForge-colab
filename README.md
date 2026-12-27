@@ -43,7 +43,7 @@ More examples (`SDXL v-pred`, `SDXL Rectified Flow`, `Krea 2`, `MiniMax H3 Image
 
 ### (Suggested) Clean install.
 
-You need Python 3.12 (recommended; 3.11 to 3.14 are supported), and Git.
+You need Python 3.12 (recommended; 3.11 to 3.15 are supported, though 3.15 currently requires compiling 3 libraries manually from source — see [docs/advanced_install.md](docs/advanced_install.md)), and Git.
 
 ```bash
 git clone https://github.com/Panchovix/stable-diffusion-webui-reForge.git
@@ -62,13 +62,17 @@ git pull
 
 Other Python versions, the torch build the launcher installs, older GPUs, CUDA 11, xformers, DirectML and Intel Arc: see [docs/advanced_install.md](docs/advanced_install.md).
 
+Optional faster installs with [uv](https://docs.astral.sh/uv/): install `uv` on your `PATH`, then set `export USE_UV=1` in `webui-user.sh` (Linux/macOS), `set USE_UV=1` in `webui-user.bat` (Windows), or add `--use-uv` to `COMMANDLINE_ARGS`. Venv creation (`uv venv --seed`) and package installs will use `uv` and fall back to `venv`/`pip` automatically if `uv` is unavailable or an extension uses a pip-only flag (see [docs/advanced_install.md](docs/advanced_install.md#using-uv)).
+
 Optional: with the `nvidia-vfx` package (0.2.0.0 or later, a CUDA 13 torch, an RTX GPU and the driver NVIDIA asks for) installed in the venv, RTX Video Super Resolution appears among the upscalers, also for the frames of a video. An older `nvidia-vfx` is ignored with a warning in the log. It is not verified yet.
+
+Optional: with [Disty0/sdnq](https://github.com/Disty0/sdnq) (`0.3.2+`, GPL-3.0, pure Python + Triton) installed in the venv (`pip install --no-deps git+https://github.com/Disty0/sdnq.git`), `sdnq` becomes available for on-the-fly diffusion and text encoder weight quantization (`Settings -> SDNQ Quantization`, `sd_unet_dtype`/`sd_text_encoder_dtype = sdnq`) and Triton quantized FlashAttention (`attention_kernel = sdnq`). See [docs/sdnq.md](docs/sdnq.md).
 
 # Backend: comfy/
 
-reForge runs on the ComfyUI backend. `comfy/` and `node_helpers.py` are a verbatim copy of ComfyUI at the commit named in `comfy_upstream.txt`, under the GPL-3.0 (full text in `LICENSE-ComfyUI`, also listed in `html/licenses.html`).
+reForge runs on the ComfyUI backend. `comfy/` and `node_helpers.py` are synced from ComfyUI at the commit named in `comfy_upstream.txt`, under the GPL-3.0 (full text in `LICENSE-ComfyUI`, also listed in `html/licenses.html`), plus a small tracked series of performance patches in `patches/comfy/`.
 
-- Nothing under `comfy/` or `node_helpers.py` is edited by hand. What reForge needs on top of the backend lives in `modules_forge/`: the bootstrap that translates the reForge flags into `comfy/cli_args.py` flags, the loader, the model families, sage attention and the sampler overlay.
+- Every local modification to `comfy/` is stored as a reproducible unified patch in `patches/comfy/` (registered with exact order and target paths in `patches/comfy/manifest.json`) and verified bit-for-bit by `tools/comfy_sync.py check --clone` (untracked hand edits, missing patches, or out-of-scope diffs fail the check, and `sync` preflights and publishes transactionally). Everything else reForge needs on top of the backend lives in `modules_forge/`: the bootstrap that translates the reForge flags into `comfy/cli_args.py` flags, the loader, the model families, sage attention and the sampler overlay.
 - `ldm_patched.*` is kept only as a compatibility alias for third-party extensions (`modules_forge/compat/ldm_patched_alias.py`). It returns the same `comfy` module objects, logs a warning once per module and will be removed.
 - What third-party extensions read to recognize reForge, the A1111 hooks each sampling route fires and the file name LoRA patches carry: [docs/extensions_contract.md](docs/extensions_contract.md).
 - The backend is synced with ComfyUI from the repository side, in periodic reviews. How, and the few runtime patches reForge applies on the `comfy` namespace: [docs/backend_sync.md](docs/backend_sync.md).
@@ -133,11 +137,11 @@ Some extra flags that can help with performance or save VRAM, or more, depending
     --xformers
         Use xformers. The launcher installs it, see docs/advanced_install.md. Without this flag xformers is disabled.
     --use-sage-attention
-        Use SageAttention, from https://github.com/thu-ml/SageAttention, on the diffusion model. Install the sageattention package in the venv separately, without it the default attention is used.
+        Use SageAttention, from https://github.com/thu-ml/SageAttention, on the diffusion model. On Windows x86_64 (CUDA 12/13, torch >= 2.10), the launcher automatically installs `triton-windows` and the prebuilt ABI3 `sageattention` wheel (see docs/advanced_install.md); on Linux install `sageattention` separately. Without it the default attention is used.
     --use-sage-attention3
         Use SageAttention 3. Needs the sageattn3 package and a Blackwell GPU, otherwise the default attention is used with a warning.
     --use-flash-attention
-        Use FlashAttention. Needs the flash-attn package, startup stops without it.
+        Use FlashAttention. On Windows and Linux x86_64 with the default torch 2.15+cu134 (Python 3.11-3.15), the launcher automatically installs the prebuilt `flash-attn` wheel (see docs/advanced_install.md). Startup stops without `flash-attn`.
     --use-ck-attention
         Use Comfy Kitchen INT8 attention on the diffusion model via the comfy-kitchen package on NVIDIA (SM75+) or AMD HIP, otherwise the default attention is used with a warning.
     --attention-split
@@ -247,6 +251,8 @@ Some extra flags that can help with performance or save VRAM, or more, depending
 
     --use-ipex
         Use Intel XPU as the torch device and install the PyTorch XPU build.
+    --use-uv
+        Use uv for faster venv creation and package installs when available (can also be enabled via USE_UV=1, disabled via USE_UV=0, or pointed to a custom binary with UV_BIN).
     --pytorch-deterministic
         Make pytorch use slower deterministic algorithms when it can. This might not make images deterministic in all cases.
 
@@ -272,12 +278,16 @@ These are forks of A1111 and Forge Neo extensions updated to work on reForge and
 
 | Fork / Built-in | Original extension | What it covers |
 |---|---|---|
-| [ADetailer-reForge](https://github.com/Panchovix/ADetailer-reForge) | [ADetailer Neo](https://github.com/Haoming02/ADetailer-Neo) by Haoming02, a rewrite of [ADetailer](https://github.com/Bing-su/adetailer) by Bing-su | ADetailer Neo on reForge, with detector classes for every YOLO model and the API arguments of Bing-su's ADetailer. It also repaints Anima and MOSS Image through the native inpaint |
+| [ADetailer-reForge](https://github.com/Panchovix/ADetailer-reForge) | [ADetailer Neo](https://github.com/Haoming02/ADetailer-Neo) by Haoming02, a rewrite of [ADetailer](https://github.com/Bing-su/adetailer) by Bing-su | ADetailer Neo on reForge, with detector classes for every YOLO model and the API arguments of Bing-su's ADetailer. It also repaints Anima and MOSS Image through the native inpaint. Supports sequential masks, optional color matching and checkpoint restoration between tabs. |
+| [sd-regional-boxes-reforge](https://github.com/Panchovix/sd-regional-boxes-reforge) | [Regional Boxes](https://github.com/eduardoabreu81/sd-regional-boxes-neo) | MOSS-Image layout prompts with Dynamic Prompts and marks on the first Qwen-Image 2.1 reference. |
+| [sd-reforge-snapref](https://github.com/Panchovix/sd-reforge-snapref) | [ArcAnima/SnapRef](https://github.com/ArcAnima/SnapRef) | Unified SnapRef reference-image extension for MOSS-Image (`SnapRef-Moss v4` FP32/FP8 with optional `isnetis.onnx` background matting and `Artist embeddings` coexistence) and Anima (`SnapRef v3`/`v2`/`v1` on 28-block Base and 40-block 2.9B) in a single `2×2` Gradio 6 accordion (`Character`, `Character & Style`, `Style`, `Mix`, and `Separate characters`). |
+| [stable-diffusion-webui-daam-reforge](https://github.com/Panchovix/stable-diffusion-webui-daam-reforge) | [DAAM](https://github.com/FallenIncursio/stable-diffusion-webui-daam) | Attention heatmaps for Anima and MOSS-Image. Enable sample saving and use full-frame denoising. |
 | [sdwebui-nai-api-reforge](https://github.com/Panchovix/sdwebui-nai-api-reforge) | [sdwebui-nai-api](https://github.com/Metachs/sdwebui-nai-api) by Metachs | NovelAI generation through its API with the newer NovelAI models (V4 and V5), references that work on Gradio 6 and through the API, and the key kept out of `config.json` |
 | [sd-forge-couple-reforge](https://github.com/Panchovix/sd-forge-couple-reforge) | [sd-forge-couple](https://github.com/Haoming02/sd-forge-couple) by Haoming02 | Forge Couple on SD1.5 and SDXL as before, and on Anima and Krea2 through the native path (Basic, Mask, Advanced with Global Effect, hires fix, and Tile mode), updated for Gradio 6 |
 | [sd-forge-negpip-reforge](https://github.com/Panchovix/sd-forge-negpip-reforge) | [sd-forge-negpip](https://github.com/Haoming02/sd-forge-negpip) by Haoming02 (based on [sd-webui-negpip](https://github.com/hako-mikan/sd-webui-negpip) by hako-mikan) | Negative Prompt in Prompt (`(concept:-1.0)`) on SD1.5, SD2, and SDXL (including `batch_size > 1` row-isolated sampling), and on native Anima (2B & 3.8B Dual Semantic Connector) at full SageAttention speed, standing down cleanly on other DiT families to coexist side-by-side with [neo-krea2-negpip](https://github.com/aoleg/neo-krea2-negpip) |
 | [sd-webui-lora-block-weight-reforge](https://github.com/Panchovix/sd-webui-lora-block-weight-reforge) | [sd-webui-lora-block-weight](https://github.com/hako-mikan/sd-webui-lora-block-weight) by hako-mikan | LoRA block weights on SD1.5, SD2 and SDXL as before, and on the native families Anima, MOSS Image, Krea2 and Flux, updated for Gradio 6 |
 | [sd-webui-regional-prompter-reforge](https://github.com/Panchovix/sd-webui-regional-prompter-reforge) | [sd-webui-regional-prompter](https://github.com/hako-mikan/sd-webui-regional-prompter) by hako-mikan | Regional Prompter on SD1.5 and SDXL as before, and its Attention and Latent modes on Anima, MOSS Image and Krea2, updated for Gradio 6 |
+| [sd-webui-supermerger-reforge](https://github.com/Panchovix/sd-webui-supermerger-reforge) | [sd-webui-supermerger](https://github.com/hako-mikan/sd-webui-supermerger) by hako-mikan | Checkpoint, DiT (`Anima`, `MOSS-Image`, `Flux`, `Krea2`, `Z-Image`), and LoRA merging, block weights, XYZ plot, and in-memory merge loading updated for reForge and Gradio 6 |
 | [sd-infinity-grid-generator-script-reforge](https://github.com/Panchovix/sd-infinity-grid-generator-script-reforge) | [sd-infinity-grid-generator-script](https://github.com/mcmonkeyprojects/sd-infinity-grid-generator-script) by mcmonkeyprojects | Multi-axis interactive HTML comparison grids updated for Gradio 6, native image families (`Anima`, `MOSS Image`, `Flux`, `Krea2`, etc.), native parameters (`Schedule type`, `Shift`, `Variant`, `Mu by resolution`, `Text Encoder`, `UNet dtype`, `Attention kernel`, `Refiner *`), and dynamic import of all `X/Y/Z plot` axes |
 | [Stable-Diffusion-Webui-Civitai-Helper](https://github.com/Panchovix/Stable-Diffusion-Webui-Civitai-Helper) | [Stable-Diffusion-Webui-Civitai-Helper](https://github.com/zixaphir/Stable-Diffusion-Webui-Civitai-Helper) by zixaphir | Adds `Video` and `Audio` tab support for trigger words, preview prompts, lazy Extra Networks containers, and Gradio 6 UI fixes on the default `master` branch (`feat/video-audio-tabs` tracks upstream [PR #158](https://github.com/zixaphir/Stable-Diffusion-Webui-Civitai-Helper/pull/158)) |
 | [sd-webui-cads-reforge](https://github.com/Panchovix/sd-webui-cads-reforge) | [sd-webui-cads](https://github.com/v0xie/sd-webui-cads) by v0xie | Condition-Annealed Diffusion Sampling across UNet, DiT, Flow, Video, and Audio models through ComfyUI `model_function_wrapper`, with per-sample `float32` rescaling, target selector, and Gradio 6 support |
@@ -293,11 +303,12 @@ These are forks of A1111 and Forge Neo extensions updated to work on reForge and
 | [a1111-sd-webui-tagcomplete-reforge](https://github.com/Panchovix/a1111-sd-webui-tagcomplete-reforge) | [a1111-sd-webui-tagcomplete](https://github.com/DominikDoom/a1111-sd-webui-tagcomplete) by DominikDoom | Tag, wildcard, embedding, and LoRA autocomplete updated for Gradio 6 prompt containers and unclipped popups across `txt2media`, `img2img`, `Video`, and `Audio`, with fixed keystroke debounce, multi-directory LoRA indexing, `Load on Generation` checkpoint sync, and hardened `/tacapi/v1/*` routes |
 | [sd-webui-tabs-extension-reforge](https://github.com/Panchovix/sd-webui-tabs-extension-reforge) | [sd-webui-tabs-extension](https://github.com/Haoming02/sd-webui-tabs-extension) by Haoming02 | Replaces extension accordions with a compact tabs layout across `txt2media` and lazy-mounted `img2img`, updated for Gradio 6 `visible="hidden"` helpers, `window.opts` settings loading, `gradio_expand` accordion hydration, `InputAccordion` checkbox decoupling, Svelte-safe selectable `Scripts` mounting, and `Reload UI` resets |
 | [stable-diffusion-webui-auto-tls-https-reforge](https://github.com/Panchovix/stable-diffusion-webui-auto-tls-https-reforge) | [stable-diffusion-webui-auto-tls-https](https://github.com/papuSpartan/stable-diffusion-webui-auto-tls-https) by papuSpartan | Automatic self-signed HTTPS migrated from `certipie` to `cryptography` with SANs and `SSL_CERT_FILE` for Gradio 6 `httpx` self-checks |
+| Built-in (`MultiDiffusion Integrated`) | [Tiled Diffusion](https://github.com/pkuliyi2015/multidiffusion-upscaler-for-automatic1111) | Set **Tile Batch Size** in txt2img or img2img. Use **Hires pass only** to keep the first pass intact and apply tiles to Hires or gallery upscaling. |
 | Built-in (`LoRA Control`) | [sd-webui-loractl](https://github.com/cheald/sd-webui-loractl) by cheald (preliminary Forge work by @1rre) | Dynamic LoRA step schedules built in (`<lora:name:0@0,1@1>` and `<lora:name:[0@0,1@1]>`), also on native families ([docs/extensions_contract.md](docs/extensions_contract.md#lora-step-schedules)). Disable external `sd_webui_loractl_reforge_y` if installed |
 | Built-in (`Classic UNet Tweaks`) | `FreeU`, `SelfAttentionGuidance`, `HyperTile`, `Kohya HRFix`, and `LatentModifier` | Consolidated classic UNet and latent modifiers grouped under a single accordion (`FreeU` step range, `SAG`, `HyperTile`, `Kohya HRFix`, and `LatentModifier`) |
 | Built-in (`CFG & Guidance`) | `Mahiro CFG`, `RescaleCFG`, `APG & Guidance Limiter`, `DynamicThresholding`, ComfyUI `SkipLayerGuidanceDiT` / `NormalizedAttentionGuidance`, and `Advanced Model Sampling` | Consolidated CFG, guidance, and sampling controls grouped under a single tabbed accordion across UNet, DiT, Flow, Video, and Audio models |
 
-The default branch of each fork already points to the Gradio 6 reForge version (`reforge` on most `-reforge` repos, `main` on `sd-webui-reforge-tagger`, `sd-dynamic-prompts-reforge`, `sd-webui-infinite-image-browsing-reforge`, `sd-webui-moar-generate-reforge`, and `sd-webui-prompt-format`, and `master` on `Stable-Diffusion-Webui-Civitai-Helper` and `stable-diffusion-webui-auto-tls-https-reforge`), so `git clone` and Install from URL in Extensions work directly. Built-in features require no installation. If an original unported extension is already installed alongside its fork, disable it in Extensions.
+The default branch of each fork already points to the Gradio 6 reForge version (`reforge` on most `-reforge` repos, `main` on `sd-reforge-snapref`, `sd-webui-reforge-tagger`, `sd-dynamic-prompts-reforge`, `sd-webui-infinite-image-browsing-reforge`, `sd-webui-moar-generate-reforge`, and `sd-webui-prompt-format`, and `master` on `Stable-Diffusion-Webui-Civitai-Helper` and `stable-diffusion-webui-auto-tls-https-reforge`), so `git clone` and Install from URL in Extensions work directly. Built-in features require no installation. If an original unported extension is already installed alongside its fork, disable it in Extensions.
 
 See [docs/gradio6_extensions.md](docs/gradio6_extensions.md) for the full Gradio 6 compatibility table (working third-party extensions, ported forks, and known incompatibilities), [Gradio 6 support discussion](https://github.com/Panchovix/stable-diffusion-webui-reForge/discussions/510) to request or report extensions, and [docs/extensions_contract.md](docs/extensions_contract.md#verified-extensions) for extension hooks and native family verification details.
 

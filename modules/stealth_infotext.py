@@ -5,14 +5,14 @@ from modules import shared
 
 
 def add_stealth_pnginfo(params: ImageSaveParams):
-    stealth_pnginfo_opt = shared.opts.data.get('stealth_pnginfo_opt', 'Alpha')
+    stealth_pnginfo_opt = shared.opts.stealth_pnginfo_opt
     if not stealth_pnginfo_opt or stealth_pnginfo_opt == 'None':
         return
     if not params.filename.endswith(('.png', '.webp')) or params.pnginfo is None:
         return
     if 'parameters' not in params.pnginfo:
         return
-    add_data(params, str(stealth_pnginfo_opt), True)
+    return add_data(params, str(stealth_pnginfo_opt), True)
 
 def prepare_data(params, mode='Alpha', compressed=True):
     signature = f"stealth_{'png' if mode == 'Alpha' else 'rgb'}{'info' if not compressed else 'comp'}"
@@ -58,6 +58,8 @@ def add_data(params, mode='Alpha', compressed=True):
             pixels[x, y] = (r, g, b, a) if mode == 'Alpha' else (r, g, b, *values[3:])
         if end_write:
             break
+    # A final RGB pixel can hold just one or two bits.
+    return mode if index >= len(binary_data) else None
 
 def read_info_from_image_stealth(image):
     width, height = image.size

@@ -31,6 +31,7 @@ class TextEncoderInfo:
     hash: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     filenames: Optional[list] = None
+    source_roles: tuple[str, ...] = ("text_encoder",)
     
     @property
     def name_for_extra(self):
@@ -143,6 +144,89 @@ def _te_load_options(te_dtype):
     return opts
 
 
+def _prepare_te_state_dict_for_sdnq(sd):
+    if "transformer.resblocks.0.ln_1.weight" in sd:
+        sd = comfy.utils.clip_text_transformers_convert(sd, "", "")
+    elif "text_projection" in sd:
+        sd = dict(sd)
+        sd["text_projection.weight"] = sd["text_projection"].transpose(0, 1)
+    if "lm_head.weight" in sd:
+        sd = dict(sd)
+        sd["model.lm_head.weight"] = sd.pop("lm_head.weight")
+    return sd
+
+
+def _apply_sdnq_to_te_state_dicts(state_dicts, metadatas, filenames, opts):
+    import comfy.model_management
+    from modules_forge import forge_loader, sdnq_ops, sdnq_quant
+
+    if forge_loader.text_encoder_dtype_option() != sdnq_quant.OPTION_NAME:
+        return state_dicts, opts, False
+    te_load_dev = opts.get("load_device") or comfy.model_management.text_encoder_device()
+    out_sds = []
+    used = False
+    for sd, meta, path in zip(state_dicts, metadatas, filenames):
+        if sdnq_quant.resolve_option(sd, meta, te_load_dev, path, role="text_encoder"):
+            sd = _prepare_te_state_dict_for_sdnq(sd)
+            sd = sdnq_quant.quantize_state_dict(sd, meta, te_load_dev, filename=path, role="text_encoder")
+            used = True
+        out_sds.append(sd)
+    if used:
+        opts = dict(
+            opts,
+            custom_operations=sdnq_ops.make_sdnq_ops(
+                sdnq_quant.get_config("text_encoder", te_load_dev),
+                base_ops=opts.get("custom_operations"),
+            ),
+        )
+    return out_sds, opts, used
+
+
+def _reload_standalone_sdnq_clip(filenames, embedding_directory, disable_dynamic=False):
+    for path in filenames:
+        model_dirs.ensure_file_volume_available(path, label="text encoder", fresh=True)
+    with torch.inference_mode(False), torch.no_grad():
+        clip = _load_loose_clip_with_sdnq(list(filenames), embedding_directory, disable_dynamic=disable_dynamic)
+        if getattr(clip, "cond_stage_model", None) is not None:
+            clip.cond_stage_model.requires_grad_(False)
+        return clip.patcher
+
+
+def _load_loose_clip_with_sdnq(filenames, embedding_directory, disable_dynamic=False, preloaded=None):
+    from modules_forge import vae_nan
+
+    vae_nan.sync_disable_mmap()
+    te_dtype, override_ctx = _te_dtype_override()
+    opts = _te_load_options(te_dtype)
+    te_is_cpu = getattr(opts.get("load_device"), "type", None) == "cpu"
+    state_dicts, metadatas, tokenizer_data = [], [], {}
+    preloaded = preloaded or {}
+    for path in filenames:
+        if path in preloaded and preloaded[path] is not None:
+            sd, meta = preloaded[path], None
+        else:
+            sd, meta = comfy.utils.load_torch_file(path, safe_load=True, return_metadata=True)
+        for key, value in (meta or {}).items():
+            if key.endswith("_tokenizer_json"):
+                tokenizer_data[key] = value
+        state_dicts.append(sd)
+        metadatas.append(meta)
+    state_dicts, opts, _ = _apply_sdnq_to_te_state_dicts(state_dicts, metadatas, filenames, opts)
+    te_kwargs = {"model_options": opts} if opts else {}
+    with override_ctx:
+        clip = comfy.sd.load_text_encoder_state_dicts(
+            state_dicts=state_dicts,
+            embedding_directory=embedding_directory,
+            clip_type=comfy.sd.CLIPType.STABLE_DIFFUSION,
+            tokenizer_data=tokenizer_data,
+            disable_dynamic=bool(disable_dynamic or te_is_cpu),
+            **te_kwargs,
+        )
+    if getattr(clip, "patcher", None) is not None and clip.patcher.cached_patcher_init is None:
+        clip.patcher.cached_patcher_init = (_reload_standalone_sdnq_clip, (tuple(filenames), embedding_directory))
+    return clip
+
+
 def _reload_sdxl_extracted_dual_clip(filenames, embedding_directory, te_opts=None, disable_dynamic=False):
     for path in filenames:
         model_dirs.ensure_file_volume_available(path, label="text encoder", fresh=True)
@@ -154,7 +238,7 @@ def _reload_sdxl_extracted_dual_clip(filenames, embedding_directory, te_opts=Non
 
 
 def _load_sdxl_dual_clip(filenames, embedding_directory, disable_dynamic=False):
-    from modules_forge import vae_nan
+    from modules_forge import forge_loader, sdnq_quant, vae_nan
 
     for path in filenames:
         model_dirs.ensure_file_volume_available(path, label="text encoder", fresh=True)
@@ -179,6 +263,12 @@ def _load_sdxl_dual_clip(filenames, embedding_directory, disable_dynamic=False):
     te_kwargs = {"model_options": opts} if opts else {}
 
     if not any(m[2] for m in metas):
+        if forge_loader.text_encoder_dtype_option() == sdnq_quant.OPTION_NAME:
+            preloaded = {path: full_sd for path, _, _, full_sd in metas if full_sd is not None}
+            clip = _load_loose_clip_with_sdnq(filenames, embedding_directory, disable_dynamic=disable_dynamic, preloaded=preloaded)
+            if getattr(clip, "patcher", None) is not None:
+                clip.patcher.cached_patcher_init = (_reload_sdxl_extracted_dual_clip, (tuple(filenames), embedding_directory))
+            return clip
         with override_ctx:
             return comfy.sd.load_clip(
                 filenames,
@@ -202,6 +292,8 @@ def _load_sdxl_dual_clip(filenames, embedding_directory, disable_dynamic=False):
         for (path, _, _, full_sd), slot in zip(metas, slots)
     ]
     del metas
+    state_dicts, opts, _ = _apply_sdnq_to_te_state_dicts(state_dicts, [None] * len(state_dicts), filenames, opts)
+    te_kwargs = {"model_options": opts} if opts else {}
     with override_ctx:
         clip = comfy.sd.load_text_encoder_state_dicts(
             state_dicts=state_dicts,
@@ -242,20 +334,23 @@ class CheckpointTextEncoder(SdTextEncoder):
         elif len(filenames) == 2:
             self.clip_model = _load_sdxl_dual_clip(filenames, shared.cmd_opts.embeddings_dir)
         else:
-            from modules_forge import vae_nan
-            vae_nan.sync_disable_mmap()
-            te_dtype, override_ctx = _te_dtype_override()
-            opts = _te_load_options(te_dtype)
-            te_is_cpu = getattr(opts.get("load_device"), "type", None) == "cpu"
-            te_kwargs = {"model_options": opts} if opts else {}
-            with override_ctx:
-                self.clip_model = comfy.sd.load_clip(
-                    filenames,
-                    embedding_directory=shared.cmd_opts.embeddings_dir,
-                    clip_type=comfy.sd.CLIPType.STABLE_DIFFUSION,
-                    disable_dynamic=te_is_cpu,
-                    **te_kwargs,
-                )
+            from modules_forge import forge_loader, sdnq_quant, vae_nan
+            if forge_loader.text_encoder_dtype_option() == sdnq_quant.OPTION_NAME:
+                self.clip_model = _load_loose_clip_with_sdnq(filenames, shared.cmd_opts.embeddings_dir)
+            else:
+                vae_nan.sync_disable_mmap()
+                te_dtype, override_ctx = _te_dtype_override()
+                opts = _te_load_options(te_dtype)
+                te_is_cpu = getattr(opts.get("load_device"), "type", None) == "cpu"
+                te_kwargs = {"model_options": opts} if opts else {}
+                with override_ctx:
+                    self.clip_model = comfy.sd.load_clip(
+                        filenames,
+                        embedding_directory=shared.cmd_opts.embeddings_dir,
+                        clip_type=comfy.sd.CLIPType.STABLE_DIFFUSION,
+                        disable_dynamic=te_is_cpu,
+                        **te_kwargs,
+                    )
         from modules_forge import forge_clip
         forge_clip.install_dynamic_vbar_rounding(self.clip_model)
         timer.record("load standalone text encoder")
@@ -312,11 +407,13 @@ class CheckpointTextEncoder(SdTextEncoder):
             timer.record("process clip state dict")
             
             # Create CLIP model
-            parameters = comfy.utils.calculate_parameters(clip_sd)
             embedding_directory = shared.cmd_opts.embeddings_dir
             te_dtype, override_ctx = _te_dtype_override()
             opts = _te_load_options(te_dtype)
             te_is_cpu = getattr(opts.get("load_device"), "type", None) == "cpu"
+            clip_sds, opts, _ = _apply_sdnq_to_te_state_dicts([clip_sd], [metadata], [self.te_info.filename], opts)
+            clip_sd = clip_sds[0]
+            parameters = comfy.utils.calculate_parameters(clip_sd)
             te_kwargs = {"model_options": opts} if opts else {}
             
             with override_ctx:
@@ -330,7 +427,10 @@ class CheckpointTextEncoder(SdTextEncoder):
                 )
             
             # Load weights
+            from modules_forge import role_loader
+            vision_roles = role_loader.checkpoint_vision_roles(clip_sd, prefix="")
             m, u = clip.load_sd(clip_sd, full_model=True)
+            role_loader.mark_checkpoint_vision(clip, vision_roles)
             if len(m) > 0:
                 # Filter out expected missing keys
                 m_filter = list(filter(
@@ -411,7 +511,7 @@ def infotext_name(info):
 
 def gguf_text_encoder(path):
     from modules_forge import model_index
-    entry = model_index.scan(path)
+    entry = model_index.scan_for_catalog(path)
     return entry['role'] == 'text_encoder' and entry.get('te_model') is not None
 
 
@@ -474,6 +574,24 @@ def list_text_encoders():
     loose_exts = (".safetensors", ".ckpt", ".pth", ".bin", ".gguf")
     part_exts = (".safetensors", ".ckpt", ".pth", ".bin")
 
+    # Keep the full catalog for API, infotext and preset lookups. Reuse the
+    # header index where possible and classify new files in the scan worker.
+    from modules_forge import model_index
+    known = model_index.cached_entries()
+
+    def source_role(path, real_path, file_stat, is_te_root):
+        if path.lower().endswith(".gguf"):
+            return "text_encoder" if gguf_text_encoder(path) else None
+        entry = model_index.cached_entry(known, real_path, file_stat) or model_index.scan_for_catalog(path)
+        role = entry.get("role", "unknown")
+        if role != "unknown":
+            return role
+        # Preserve new encoders and legacy .bin/.pth files in dedicated TE
+        # roots without unpickling weights. Treat .ckpt as a checkpoint.
+        if is_te_root and not path.lower().endswith(".ckpt"):
+            return "text_encoder"
+        return "checkpoint"
+
     def _te_worker(origin, heartbeat, gen):
         spec = origin_specs.get(origin) or {"raw": origin, "role": "text_encoder", "is_te_root": False, "is_extra": False}
         heartbeat()
@@ -499,30 +617,26 @@ def list_text_encoders():
             allowed_extensions=loose_exts,
             skip_hidden=skip_hidden,
             follow_symlinks=True,
+            collect_stat=True,
         )
         raw_count = len(walked_files)
         items = []
-        for full_path in walked_files:
+        roles = {}
+        for full_path, file_stat in walked_files:
             heartbeat()
             try:
                 real_path = os.path.realpath(full_path)
+                heartbeat()
+                role = source_role(full_path, real_path, file_stat, spec["is_te_root"])
             except OSError as exc:
                 st_err = model_dirs._classify_oserror(exc, full_path, full_path)
                 errs.append((full_path, st_err.code, st_err.detail))
                 logging.warning("[sd_text_encoder] Skipping unreadable file '%s': %s", full_path, exc)
                 continue
-            if full_path.lower().endswith(".gguf"):
-                try:
-                    is_gguf_te = gguf_text_encoder(full_path)
-                except OSError as exc:
-                    st_err = model_dirs._classify_oserror(exc, full_path, full_path)
-                    errs.append((full_path, st_err.code, st_err.detail))
-                    logging.warning("[sd_text_encoder] Skipping unreadable GGUF '%s': %s", full_path, exc)
-                    continue
-                heartbeat()
-                if not is_gguf_te:
-                    continue
-            items.append(("loose", st.normalized, full_path, real_path))
+            if role is None:
+                continue
+            roles[full_path] = role
+            items.append(("loose", st.normalized, full_path, real_path, role))
             heartbeat()
 
         if spec["is_te_root"]:
@@ -569,11 +683,8 @@ def list_text_encoders():
                                 lower_p = fpath.lower()
                                 if lower_p.endswith(part_exts):
                                     bundle_files.append(fpath)
-                                elif lower_p.endswith(".gguf"):
-                                    is_gguf_te = gguf_text_encoder(fpath)
-                                    heartbeat()
-                                    if is_gguf_te:
-                                        bundle_files.append(fpath)
+                                elif lower_p.endswith(".gguf") and fpath in roles:
+                                    bundle_files.append(fpath)
                             except OSError as exc:
                                 st_err = model_dirs._classify_oserror(exc, fpath, fpath)
                                 errs.append((fpath, st_err.code, st_err.detail))
@@ -586,7 +697,7 @@ def list_text_encoders():
                     continue
 
                 bundle_files.sort()
-                if len(bundle_files) in FOLDER_PARTS:
+                if len(bundle_files) in FOLDER_PARTS and all(path in roles for path in bundle_files):
                     try:
                         bundle_key = tuple(os.path.realpath(f) for f in bundle_files)
                     except OSError as exc:
@@ -594,7 +705,8 @@ def list_text_encoders():
                         errs.append((folder, st_err.code, st_err.detail))
                         logging.warning("[sd_text_encoder] Skipping unreadable text encoder bundle '%s': %s", folder, exc)
                         continue
-                    items.append(("bundle", name, tuple(bundle_files), bundle_key))
+                    bundle_roles = tuple(roles[path] for path in bundle_files)
+                    items.append(("bundle", name, tuple(bundle_files), bundle_key, bundle_roles))
                     heartbeat()
 
         root_failed = any(p == st.normalized or p == origin for p, _c, _d in errs)
@@ -651,7 +763,7 @@ def list_text_encoders():
         for item in res.items:
             if item[0] != "loose":
                 continue
-            _, checkpoint_dir, full_path, real_path = item
+            _, checkpoint_dir, full_path, real_path, role = item
             if real_path in seen_files:
                 continue
             seen_files.add(real_path)
@@ -670,6 +782,7 @@ def list_text_encoders():
                 filename=full_path,
                 title=title,
                 model_name=model_name,
+                source_roles=(role,),
             )
             te_info._realpath = real_path
             new_options.append(CheckpointTextEncoderOption(te_info))
@@ -680,7 +793,7 @@ def list_text_encoders():
         for item in res.items:
             if item[0] != "bundle":
                 continue
-            _, name, files_tuple, bundle_key = item
+            _, name, files_tuple, bundle_key, bundle_roles = item
             if bundle_key in seen_bundles:
                 continue
             seen_bundles.add(bundle_key)
@@ -690,6 +803,7 @@ def list_text_encoders():
                 title=f"TE: {name} ({FOLDER_PARTS[len(files_list)]})",
                 model_name=name,
                 filenames=files_list,
+                source_roles=bundle_roles,
             )
             bundle_info._bundle_key = bundle_key
             new_options.append(CheckpointTextEncoderOption(bundle_info))

@@ -252,7 +252,7 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
     for eid in (
         "reforge_preset_edit_btn",
         "reforge_preset_inline_editor",
-        "reforge_preset_inline_title",
+        "reforge_preset_inline_select",
         "reforge_preset_inline_name",
         "reforge_preset_inline_save",
         "reforge_preset_inline_save_apply",
@@ -311,13 +311,16 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
     assert len(ckpt_vis_dep) == 1 and len(cfg_vis_dep) == 1
 
     open_then = deps[deps.index(toggle_dep[0]) + 1]
-    save_then = deps[deps.index(save_dep[0]) + 1]
     save_apply_then = deps[deps.index(save_apply_dep[0]) + 1]
     assert open_then["targets"] == [(None, "then")] and open_then["backend_fn"] is False
-    assert "popupId('reforge_preset_inline_editor')" in (open_then.get("js") or "")
-    assert len(close_dep) == 1 and close_dep[0]["backend_fn"] is False and "closePopup" in (close_dep[0].get("js") or "")
-    assert save_then["targets"] == [(None, "then")] and save_then["backend_fn"] is False and "closePopup" in (save_then.get("js") or "")
-    assert save_apply_then["targets"] == [(None, "then")] and save_apply_then["backend_fn"] is False and "closePopup" in (save_apply_then.get("js") or "")
+    assert "openPresetEditor" in (open_then.get("js") or "")
+    assert not close_dep[0]["backend_fn"] and "closePresetEditor" in (close_dep[0].get("js") or "")
+    assert save_apply_then["trigger_only_on_success"] and "closePresetEditor" in (save_apply_then.get("js") or "")
+    assert save_dep[0]["inputs"][0] == del_dep[0]["inputs"][0] == qb.inline_select._id
+    assert qb.inline_name._id not in toggle_dep[0]["outputs"]  # opening must not replace unsaved fields
+    draft = next(d for d in deps if (qb.inline_select._id, "change") in map(tuple, d["targets"]))
+    assert draft["outputs"] == [c._id for c in qb.inline_fields] + [qb.baseline._id]
+    load_draft = demo.fns[draft["id"]].fn
 
     # Live negative + dynamic schedule visibility callbacks
     assert demo.fns[cfg_vis_dep[0]["id"]].fn("", "4.0")["visible"] is True
@@ -339,19 +342,19 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
         assert sp is not None, f"missing starter {starter_name}"
         assert "prompt_prefix" not in sp and "negative_prompt_prefix" not in sp
 
-    res_anima = demo.fns[toggle_dep[0]["id"]].fn("Anima")
-    assert res_anima[0]["visible"] is True
-    assert res_anima[19] == ""
-    assert res_anima[20]["value"] == "" and res_anima[20]["visible"] is True
+    res_anima = load_draft("Anima")
+    assert res_anima[0] == "Anima"
+    assert res_anima[18] == ""
+    assert res_anima[19]["value"] == "" and res_anima[19]["visible"] is True
 
-    res_krea = demo.fns[toggle_dep[0]["id"]].fn("Krea2")
-    assert res_krea[0]["visible"] is True
-    assert res_krea[19] == ""
-    assert res_krea[20]["value"] == "" and res_krea[20]["visible"] is False
+    res_krea = load_draft("Krea2")
+    assert res_krea[0] == "Krea2"
+    assert res_krea[18] == ""
+    assert res_krea[19]["value"] == "" and res_krea[19]["visible"] is False
 
     # form_vals: name, ckpt, te, vae, sampler, scheduler, steps, cfg, shift, denoise, w, h, batch, hr_mode, hr_up, hr_scale, hr_steps, hr_cfg, prompt, neg_prompt
     form_args = ["CustomNoSteps", "", "", "", "Euler", "Simple", "", "4.5", "3.0", "", "1024", "1024", "", "Unchanged", "", "", "", "", "1girl", "lowres"]
-    res_save = demo.fns[save_dep[0]["id"]].fn("Krea2", *form_args)
+    res_save = demo.fns[save_dep[0]["id"]].fn("Krea2", None, *form_args)
     assert len(res_save) == len(save_dep[0]["outputs"])
     saved = user_presets.get_preset("CustomNoSteps")
     assert saved == {
@@ -365,14 +368,14 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
         "negative_prompt_prefix": "lowres",
     }
 
-    res_reopen = demo.fns[toggle_dep[0]["id"]].fn("CustomNoSteps")
-    assert res_reopen[19] == "1girl"
-    assert res_reopen[20]["value"] == "lowres" and res_reopen[20]["visible"] is True
+    res_reopen = load_draft("CustomNoSteps")
+    assert res_reopen[18] == "1girl"
+    assert res_reopen[19]["value"] == "lowres" and res_reopen[19]["visible"] is True
     assert demo.fns[clear_prompts_dep[0]["id"]].fn() == ["", ""]
 
     # CFG=1.0 omits negative_prompt_prefix even if passed in form args
     form_no_neg = ["CustomNoNeg", "", "", "", "Euler", "Simple", "", "1.0", "", "", "1024", "1024", "", "Unchanged", "", "", "", "", "1girl", "should_omit"]
-    demo.fns[save_dep[0]["id"]].fn("CustomNoNeg", *form_no_neg)
+    demo.fns[save_dep[0]["id"]].fn("CustomNoNeg", None, *form_no_neg)
     saved_no_neg = user_presets.get_preset("CustomNoNeg")
     assert saved_no_neg == {
         "sampler_name": "Euler",
@@ -391,12 +394,12 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
 
     # Inline target_tabs tick selection: default all checked -> subset ["txt2media"] -> re-check all removes key
     n_sig = len(user_presets.sigmas_recipe_field_specs())
-    assert res_anima[-2] == ["txt2media", "img2img", "Video", "Audio"]
+    assert res_anima[-3] == ["txt2media", "img2img", "Video", "Audio"]
     form_txt_only = [
         "InlineTxtOnly", "", "", "", "Euler", "Simple", "24", "4.5", "", "", "1024", "1024", "",
         "Unchanged", "", "", "", "", "", "", "Unchanged", "Unchanged", *([""] * n_sig), ["txt2media"],
     ]
-    demo.fns[save_dep[0]["id"]].fn("None", *form_txt_only)
+    demo.fns[save_dep[0]["id"]].fn("None", None, *form_txt_only)
     saved_txt_only = user_presets.get_preset("InlineTxtOnly")
     assert saved_txt_only == {
         "sampler_name": "Euler",
@@ -407,10 +410,10 @@ def _check_inline_preset_editor_and_starters(demo, tmpdir):
         "height": 1024,
         "target_tabs": ["txt2img"],
     }
-    reopen_txt_only = demo.fns[toggle_dep[0]["id"]].fn("InlineTxtOnly")
-    assert reopen_txt_only[-2] == ["txt2media"]
+    reopen_txt_only = load_draft("InlineTxtOnly")
+    assert reopen_txt_only[-3] == ["txt2media"]
     form_recheck_all = [*form_txt_only[:-1], ["txt2media", "img2img", "Video", "Audio"]]
-    demo.fns[save_dep[0]["id"]].fn("InlineTxtOnly", *form_recheck_all)
+    demo.fns[save_dep[0]["id"]].fn("InlineTxtOnly", reopen_txt_only[-1], *form_recheck_all)
     assert "target_tabs" not in (user_presets.get_preset("InlineTxtOnly") or {})
     demo.fns[del_dep[0]["id"]].fn("InlineTxtOnly", "InlineTxtOnly")
 

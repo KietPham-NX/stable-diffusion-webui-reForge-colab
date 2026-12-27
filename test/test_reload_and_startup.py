@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from unittest import mock
 
@@ -80,6 +81,10 @@ def startup_checks():
 
     checks = {}
     queued = []
+    checks["a fresh configuration defers checkpoint loading until generation"] = (
+        shared.opts.get_default("sd_checkpoint_load_mode") == sd_models.LOAD_MODE_DEFERRED
+        and sd_models.is_deferred_load_mode()
+    )
     noop = lambda *a, **kw: None
     with mock.patch.object(sd_samplers, "set_samplers", noop), \
             mock.patch.object(extensions, "list_extensions", noop), \
@@ -94,7 +99,15 @@ def startup_checks():
             mock.patch.object(ui_extra_networks, "register_default_pages", noop), \
             mock.patch.object(extra_networks, "initialize", noop), \
             mock.patch.object(extra_networks, "register_default_extra_networks", noop), \
-            mock.patch.object(main_thread, "run_detached", lambda fn, *a, **kw: queued.append(fn)):
+            mock.patch.object(main_thread, "run_detached", lambda fn, *a, **kw: queued.append(fn)), \
+            mock.patch.dict(shared.opts.data, {}):
+        with mock.patch.object(shared.cmd_opts, "skip_load_model_at_start", False), \
+                mock.patch.dict(shared.opts.data, {"skip_load_model_at_start": False}), \
+                mock.patch.object(shared.cmd_opts, "ui_debug_mode", False):
+            initialize.initialize_rest(reload_script_modules=False)
+        checks["default startup does not enqueue a model load"] = not queued
+        queued.clear()
+        shared.opts.data["sd_checkpoint_load_mode"] = sd_models.LOAD_MODE_INSTANT
         with mock.patch.object(shared.cmd_opts, "skip_load_model_at_start", True), \
                 mock.patch.dict(shared.opts.data, {"skip_load_model_at_start": False}), \
                 mock.patch.object(shared.cmd_opts, "ui_debug_mode", False):
@@ -113,7 +126,7 @@ def startup_checks():
             initialize.initialize_rest(reload_script_modules=False)
         enqueued = list(queued)
 
-    checks["initialize_rest skips main_thread.run_detached(get_sd_model) when skip_load_model_at_start is True (cmd_opts or opts) and enqueues it when False"] = (
+    checks["an explicit instant load respects both skip_load_model_at_start settings"] = (
         skipped == [] and opts_skipped == [] and enqueued == [sd_models.model_data.get_sd_model]
     )
     return checks
@@ -352,6 +365,10 @@ def settings_reload_checks():
         load_mode_changed_val = rev_ui.next_model_revision()
         shared.opts.data["sd_model_checkpoint"] = "b.safetensors"
         ckpt_changed_val = rev_ui.next_model_revision()
+        shared.opts.data["sd_text_encoder_show_checkpoints"] = True
+        choices_changed_val = rev_ui.next_model_revision()
+        shared.opts.data["family_accordion_state"] = "Collapsed"
+        panels_changed_val = rev_ui.next_model_revision()
     checks["UiSettings.next_model_revision skips unrelated edits and bumps revision when model, VAE, TE, or load_mode state changes"] = (
         same_upd == gr.skip()
         and unrelated_upd == gr.skip()
@@ -360,6 +377,8 @@ def settings_reload_checks():
         and te_changed_val == "2"
         and load_mode_changed_val == "3"
         and ckpt_changed_val == "4"
+        and choices_changed_val == "5"
+        and panels_changed_val == "6"
     )
 
     # 5. Apply settings submit routes errors to result (not model_revision), run_settings handles save AssertionError/OSError,
@@ -464,6 +483,52 @@ def settings_reload_checks():
     return checks
 
 
+def manual_selection_checks():
+    from modules import call_queue, fifo_lock, shared, ui_settings
+
+    checks = {}
+    flag = "allow_mid_generation_model_changes"
+    checks["manual model changes wait for the full job by default"] = shared.opts.get_default(flag) is False
+    key = "sd_model_checkpoint"
+    ui = ui_settings.UiSettings()
+    for enabled in (False, True):
+        # Hold the real FIFO like a multi-cell job. Observe the exact point where the
+        # request joins the queue, instead of racing a sleep against the UI worker.
+        joined = threading.Event()
+        results = []
+        callbacks = []
+
+        class ObservedQueue(fifo_lock.FIFOLock):
+            def __enter__(self):
+                joined.set()
+                return super().__enter__()
+
+        def change():
+            results.append(ui.run_settings_single("next.safetensors", key))
+
+        callback = call_queue.wrap_queued_call(lambda: callbacks.append(shared.opts.sd_model_checkpoint))
+        with mock.patch.dict(shared.opts.data, {key: "base.safetensors", flag: enabled}), \
+                mock.patch.object(shared.opts, "save"), \
+                mock.patch.object(ui_settings, "get_value_for_setting", return_value=None), \
+                mock.patch.object(shared.opts.data_labels[key], "onchange", callback):
+            with mock.patch.object(call_queue, "queue_lock", ObservedQueue()):
+                with call_queue.queue_lock:
+                    joined.clear()
+                    worker = threading.Thread(target=change, daemon=True)
+                    worker.start()
+                    assert joined.wait(4), "selection did not reach the generation queue"
+                    expected = "next.safetensors" if enabled else "base.safetensors"
+                    checks[f"during a job the quicksetting honors mid-generation changes={enabled}"] = (
+                        shared.opts.sd_model_checkpoint == expected and not callbacks
+                    )
+                worker.join(4)
+            assert not worker.is_alive(), "model callback tried to acquire its own queue lock"
+            checks[f"one callback after the job with mid-generation changes={enabled}"] = (
+                len(results) == 1 and callbacks == ["next.safetensors"] and shared.opts.sd_model_checkpoint == "next.safetensors"
+            )
+    return checks
+
+
 def main():
     sys.path.insert(0, ROOT)
     with tempfile.TemporaryDirectory() as data:
@@ -473,7 +538,7 @@ def main():
         from modules import shared_init
         shared_init.initialize()
         importlib.import_module("modules.processing")
-        checks = {**reload_checks(), **startup_checks(), **reload_if_changed_checks(), **settings_reload_checks()}
+        checks = {**reload_checks(), **startup_checks(), **reload_if_changed_checks(), **settings_reload_checks(), **manual_selection_checks()}
     for name, ok in checks.items():
         print("ok  " if ok else "FAIL", name)
     print("OK" if all(checks.values()) else "FAIL")

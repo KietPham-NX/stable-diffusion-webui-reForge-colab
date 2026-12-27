@@ -269,7 +269,7 @@ axis_options = [
     AxisOption("Sigma max", float, apply_field("s_tmax")),
     AxisOption("Sigma noise", float, apply_field("s_noise")),
     AxisOption("Euler A2 extrapolation", float, apply_override("euler_a2_extrapolation"), confirm=confirm_range(0.0, 1.5, "Euler A2 extrapolation")),
-    AxisOption("Schedule type", str, apply_field("scheduler"), choices=lambda: [x.label for x in sd_schedulers.schedulers]),
+    AxisOption("Schedule type", str, apply_field("scheduler"), choices=lambda: sd_schedulers.visible_scheduler_labels()),
     AxisOption("Schedule min sigma", float, apply_override("sigma_min")),
     AxisOption("Schedule max sigma", float, apply_override("sigma_max")),
     AxisOption("Schedule rho", float, apply_override("rho")),
@@ -299,7 +299,7 @@ axis_options = [
     AxisOption("Refiner switch at", float, apply_field('refiner_switch_at')),
     AxisOption("Refiner CFG scale", float, apply_field('refiner_cfg_scale')),
     AxisOption("Refiner sampler", str, apply_field('refiner_sampler'), choices=lambda: ['Use same sampler'] + sd_samplers.visible_sampler_names()),
-    AxisOption("Refiner schedule type", str, apply_field('refiner_scheduler'), choices=lambda: ['Use same scheduler'] + [x.label for x in sd_schedulers.schedulers]),
+    AxisOption("Refiner schedule type", str, apply_field('refiner_scheduler'), choices=lambda: ['Use same scheduler'] + sd_schedulers.visible_scheduler_labels()),
     AxisOption("RNG source", str, apply_override("randn_source"), choices=lambda: ["GPU", "CPU", "NV"]),
     AxisOption("Size", str, apply_size),
     AxisOption("Shift", float, apply_family_field("shift")),
@@ -781,24 +781,25 @@ class Script(scripts.Script):
         # `for` loop.
         first_axes_processed = 'z'
         second_axes_processed = 'y'
-        if x_opt.cost > y_opt.cost and x_opt.cost > z_opt.cost:
-            first_axes_processed = 'x'
-            if y_opt.cost > z_opt.cost:
-                second_axes_processed = 'y'
-            else:
-                second_axes_processed = 'z'
-        elif y_opt.cost > x_opt.cost and y_opt.cost > z_opt.cost:
-            first_axes_processed = 'y'
-            if x_opt.cost > z_opt.cost:
-                second_axes_processed = 'x'
-            else:
-                second_axes_processed = 'z'
-        elif z_opt.cost > x_opt.cost and z_opt.cost > y_opt.cost:
-            first_axes_processed = 'z'
-            if x_opt.cost > y_opt.cost:
-                second_axes_processed = 'x'
-            else:
-                second_axes_processed = 'y'
+        if opts.xyz_use_cost:
+            if x_opt.cost > y_opt.cost and x_opt.cost > z_opt.cost:
+                first_axes_processed = 'x'
+                if y_opt.cost > z_opt.cost:
+                    second_axes_processed = 'y'
+                else:
+                    second_axes_processed = 'z'
+            elif y_opt.cost > x_opt.cost and y_opt.cost > z_opt.cost:
+                first_axes_processed = 'y'
+                if x_opt.cost > z_opt.cost:
+                    second_axes_processed = 'x'
+                else:
+                    second_axes_processed = 'z'
+            elif z_opt.cost > x_opt.cost and z_opt.cost > y_opt.cost:
+                first_axes_processed = 'z'
+                if x_opt.cost > y_opt.cost:
+                    second_axes_processed = 'x'
+                else:
+                    second_axes_processed = 'y'
 
         grid_infotext = [None] * (1 + len(zs))
 

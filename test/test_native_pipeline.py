@@ -253,11 +253,12 @@ def run_checks():
     checks["gate: ControlNet units pass the gate as they are, the extension decides each one on a native family"] = p.script_args == tuple(units) and lines == [] and p.extra_generation_params == {}
     p, lines = gated(anima, [(ThirdParty, "PAG", [False]), (Builtin, "plain", [True])], tome=0.3)
     checks["gate: third-party scripts with process hooks are named on an unverified family, ToMe is skipped"] = lines == ["Notice: ToMe has no effect on Anima: it needs UNet blocks. Skipped", "Notice: Anima is not verified with third-party scripts, they run on it as they are: PAG"] and p.extra_generation_params == {"No effect on this family": "ToMe"}
-    p_verified, lines_verified = gated(anima, [(ThirdParty, "Forge Couple", [True]), (ThirdParty, "LoRA Block Weight", [True]), (ThirdParty, "Regional Prompter", [True]), (ThirdParty, "ADetailer", [True]), (ThirdParty, "Dynamic Prompts v2.17.1", [True])])
-    p_mixed, lines_mixed = gated(moss_loaded, [(ThirdParty, "LoRA Block Weight", [True]), (ThirdParty, "Forge Couple", [True])])
+    p_verified, lines_verified = gated(anima, [(ThirdParty, "Forge Couple", [True]), (ThirdParty, "LoRA Block Weight", [True]), (ThirdParty, "Regional Prompter", [True]), (ThirdParty, "ADetailer", [True]), (ThirdParty, "SnapRef", [True]), (ThirdParty, "Dynamic Prompts v2.17.1", [True])])
+    p_mixed, lines_mixed = gated(moss_loaded, [(ThirdParty, "LoRA Block Weight", [True]), (ThirdParty, "SnapRef", [True]), (ThirdParty, "Forge Couple", [True])])
     checks["gate: verified third-party scripts omit notice on verified families while unverified combinations still warn"] = (
         lines_verified == []
         and lines_mixed == ["Notice: MOSS-Image is not verified with third-party scripts, they run on it as they are: Forge Couple"]
+        and not feature_gate.is_verified_script("SnapRef", types.SimpleNamespace(name="Flux", verified=False))
     )
 
     import comfy.model_sampling
@@ -301,7 +302,7 @@ def run_checks():
     unet, result, calls, lines = with_recipes({"slg": {"capas_single": "22"}})
     checks["recipes: unknown arguments give a legible error before the recipe runs"] = isinstance(result, ValueError) and "recipe slg" in str(result) and "capas_single" in str(result) and calls == []
     toy = ToyUnet([])
-    checks["recipes: a family without a default recipe keeps its unet"] = native_pipeline.recipes(types.SimpleNamespace(recipes=None), family["Anima"], toy) is toy and toy.calls == []
+    checks["recipes: a family without an active unet recipe keeps its unet"] = native_pipeline.recipes(types.SimpleNamespace(recipes=None), family["Anima"], toy) is toy and toy.calls == []
 
     import base64
     import dataclasses
@@ -338,7 +339,7 @@ def run_checks():
 
     def edit_conds(fam, requested, images=(refs[0], png(refs[1])), prompt="a cat"):
         clip, vae = RefClip(), RefVAE()
-        p = types.SimpleNamespace(sd_model=types.SimpleNamespace(family=fam, forge_objects=types.SimpleNamespace(vae=vae)), recipes=requested, reference_images=list(images), extra_generation_params={})
+        p = types.SimpleNamespace(sd_model=types.SimpleNamespace(family=fam, forge_objects=types.SimpleNamespace(vae=vae)), recipes=requested, reference_images=list(images), width=32, height=32, extra_generation_params={})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             scheduled = native_pipeline.conds(p, clip, prompt, "low", 4)
@@ -360,8 +361,8 @@ def run_checks():
     checks["edit: without reference images, or with edit off, the conds are the plain encode, with a notice when images are left out"] = (
         "reference_latents" not in positive[0][1] and vae.seen == [] and lines == [] and "reference_latents" not in plain[0][0][1] and plain[3].seen == []
         and plain[4] == ["Notice: MOSS-Image has no recipe that takes reference images: 2 ignored"])
-    lines = edit_conds(family["Anima"], None)[4]
-    checks["edit: a family without a reference recipe leaves the images out with a notice"] = "Notice: Anima has no recipe that takes reference images: 2 ignored" in lines
+    lines = edit_conds(dataclasses.replace(families.describe(by_name["Flux"]), text_route="literal"), None)[4]
+    checks["edit: a family without a reference recipe leaves the images out with a notice"] = "Notice: Flux.1 has no recipe that takes reference images: 2 ignored" in lines
     latents = [{"samples": torch.full([1, 4, 2, 2], float(k))} for k in range(2)]
     chained = edit_model.reference_latent(edit_model.reference_latent([[torch.zeros([1, 2, 4]), {}]], latents[0]), latents[1])
     reference = dataclasses.replace(family["Anima"], recipes=("reference_latent",))
@@ -380,7 +381,7 @@ def run_checks():
     empty = types.SimpleNamespace()
     family_ui.set_reference_images(empty, None, None, None)
     checks["UI: reference slots shown for a family with a reference recipe, the filled slots reach p in order"] = (
-        family_ui.takes_references(moss) and not family_ui.takes_references(family["Anima"]) and slotted.reference_images == [refs[0]] and empty.reference_images is None and family_ui.REFERENCE_SLOTS == 3)
+        family_ui.takes_references(moss) and family_ui.takes_references(family["Anima"]) and slotted.reference_images == [refs[0]] and empty.reference_images is None and family_ui.REFERENCE_SLOTS == 3)
 
     from modules_forge import family_hints
     from modules_forge.comfy_recipes import flux, qwen
@@ -642,8 +643,8 @@ def run_checks():
         all(native_pipeline.sampler_name(x) in comfy.samplers.SAMPLER_NAMES or native_pipeline.sampler_name(x) in sampling_host.NATIVE_EXTRA_SAMPLERS for x in offered)
         and not {"DDIM", "PLMS", "UniPC", "Restart", "Euler Dy"} & set(offered) and {"Euler", "Euler a", "ER SDE", "DPM++ 2M", "Heun", "RES Multistep", "LCM"} <= set(offered)
         and native_pipeline.sampler_name("LCM") == "lcm")
-    checks["schedulers offered to native families: the ones calculate_sigmas knows, Automatic as normal"] = (
-        offered_schedulers == ["Automatic", "Karras", "Exponential", "SGM Uniform", "KL Optimal", "Simple", "Normal", "DDIM", "Beta", "Linear Quadratic"]
+    checks["native schedulers include Flux2 and FlowMatch, Automatic remains normal"] = (
+        offered_schedulers == ["Automatic", "Karras", "Exponential", "SGM Uniform", "KL Optimal", "Simple", "Normal", "DDIM", "Beta", "Linear Quadratic", "Flux2", "FlowMatch"]
         and set(comfy.samplers.SCHEDULER_NAMES) <= {native_pipeline.scheduler_name(x) for x in offered_schedulers}
     )
     known = []
@@ -653,7 +654,7 @@ def run_checks():
             known.append(x.label)
         except ValueError:
             pass
-    checks["calculate_sigmas takes exactly the offered schedulers"] = known == offered_schedulers
+    checks["native_sigmas takes exactly the offered schedulers"] = known == offered_schedulers
     lq_comfy = sampling_link.native_sigmas(anima_sampling, "linear_quadratic", 8)
     lq_classic = sd_schedulers.linear_quadratic_scheduler(8, float(anima_sampling.sigma_min), float(anima_sampling.sigma_max))
     kl_comfy = sampling_link.native_sigmas(anima_sampling, "kl_optimal", 8)
@@ -846,12 +847,34 @@ def run_checks():
     init = native_pipeline.encode(vae, pixels)
     p = toy_p(["cat", "cat"], init_latent=init, denoising_strength=0.6)
     out, seen, _ = toy_generate(p)
-    pin = comfy.samplers.KSampler(cpu_unet("Anima"), steps=4, device="cpu", sampler="euler", scheduler="simple", denoise=0.6).sigmas
+    full_pin = comfy.samplers.KSampler(cpu_unet("Anima"), steps=4, device="cpu", sampler="euler", scheduler="simple", denoise=1.0).sigmas
+    sliced_pin = full_pin[4 - int(0.6 * 4) - 1:]
     direct_unet = cpu_unet("Anima")
     scheduled = [prompt_route.encode_prompt(ToyEncoder(), "weighted", "cat", 4), [prompt_route.encode_schedule(ToyEncoder(), "weighted", "neg", 4)]]
-    direct = sampling_host.sample_native(direct_unet, *(prompt_route.flat(x) for x in scheduled), init, seed=12345, sampler="euler", steps=4, sigmas=pin, cfg=4.0)
-    checks["toy generate img2img: steps and denoise as the pin's KSampler with the same steps and denoise, sampled from the encoded latent with the batch noise"] = (
-        seen == [round(float(s), 6) for s in pin[:-1] for _ in range(2)] and len(seen) == 8 and torch.equal(out[0], native_pipeline.images(types.SimpleNamespace(), native_pipeline.decode(LatentVAE(), direct))[0]))
+    direct_sliced = sampling_host.sample_native(direct_unet, *(prompt_route.flat(x) for x in scheduled), init, seed=12345, sampler="euler", steps=4, sigmas=sliced_pin, cfg=4.0)
+    checks["toy generate img2img: default img2img_fix_steps=False slices the requested step schedule like A1111"] = (
+        seen == [round(float(s), 6) for s in sliced_pin[:-1] for _ in range(2)] and len(seen) == 6
+        and torch.equal(out[0], native_pipeline.images(types.SimpleNamespace(), native_pipeline.decode(LatentVAE(), direct_sliced))[0]))
+
+    p_fix = toy_p(["cat", "cat"], init_latent=init, denoising_strength=0.6, override_settings={"img2img_fix_steps": True})
+    out_fix, seen_fix, _ = toy_generate(p_fix)
+    pin = comfy.samplers.KSampler(cpu_unet("Anima"), steps=4, device="cpu", sampler="euler", scheduler="simple", denoise=0.6).sigmas
+    direct_fix = sampling_host.sample_native(cpu_unet("Anima"), *(prompt_route.flat(x) for x in scheduled), init, seed=12345, sampler="euler", steps=4, sigmas=pin, cfg=4.0)
+    checks["toy generate img2img: img2img_fix_steps=True matches the pin's KSampler with exact steps and denoise"] = (
+        seen_fix == [round(float(s), 6) for s in pin[:-1] for _ in range(2)] and len(seen_fix) == 8
+        and torch.equal(out_fix[0], native_pipeline.images(types.SimpleNamespace(), native_pipeline.decode(LatentVAE(), direct_fix))[0]))
+
+    anima_ms4 = class_sampling("Anima", comfy.model_base.ModelType.FLOW, shift=4.0)
+    p_anima_i2i = types.SimpleNamespace(override_settings={})
+    p_anima_fix = types.SimpleNamespace(override_settings={"img2img_fix_steps": True})
+    sig_default = sampling_link.native_sigmas(anima_ms4, "normal", 24, 0.12, sampler="euler", p=p_anima_i2i, hires=False)
+    sig_fixed = sampling_link.native_sigmas(anima_ms4, "normal", 24, 0.12, sampler="euler", p=p_anima_fix, hires=False)
+    sig_hires = sampling_link.native_sigmas(anima_ms4, "normal", 24, 0.12, sampler="euler", p=p_anima_i2i, hires=True)
+    sig_direct = sampling_link.native_sigmas(anima_ms4, "normal", 24, 0.12, sampler="euler")
+    checks["native_sigmas: Anima 24 steps @ 0.12 denoise runs 3 sliced steps by default and 24 exact steps for fix_steps, hires, or p=None"] = (
+        len(sig_default) == 4 and abs(float(sig_default[0]) - 0.28494) < 1e-3
+        and len(sig_fixed) == 25 and abs(float(sig_fixed[0]) - 0.35100) < 1e-3
+        and torch.equal(sig_hires, sig_fixed) and torch.equal(sig_direct, sig_fixed))
 
     import comfy.sampler_helpers
     from PIL import Image
@@ -937,6 +960,74 @@ def run_checks():
         and video_refused
     )
 
+    from unittest import mock
+    from modules import processing
+
+    for upscaler in ("Latent", "Lanczos"):
+        for prompts in (["cat", "cat"], ["cat", "dog"]):
+            p = hires_p("Anima", 48, 48, upscaler, firstpass_image=firstpass, batch_size=3,
+                        prompts=prompts, negative_prompts=["neg", "neg"],
+                        hr_prompts=prompts, hr_negative_prompts=["neg", "neg"],
+                        seeds=[12345, 12346], subseeds=[54321, 54322], subseed_strength=0.3, hr_cfg=1.0)
+            variants, _, _ = toy_generate(p)
+            singles = [
+                toy_generate(hires_p(
+                    "Anima", 48, 48, upscaler, firstpass_image=firstpass,
+                    prompts=[prompt], hr_prompts=[prompt], seeds=[seed],
+                    subseeds=[subseed], subseed_strength=p.subseed_strength, hr_cfg=p.hr_cfg,
+                ))[0][0]
+                for prompt, seed, subseed in zip(prompts, p.seeds, p.subseeds)
+            ]
+            checks[f"gallery hires {upscaler} {prompts}: actual batch rows and noise match single variants after one encode"] = (
+                len(variants) == 2
+                and all(torch.allclose(actual, expected, atol=1e-5) for actual, expected in zip(variants, singles))
+                and not torch.equal(variants[0], variants[1])
+                and sum(call[0] == "encode" for call in p.sd_model.forge_objects.vae.calls) == 1
+            )
+
+    sample_gallery_group = native_pipeline.sample
+
+    def interrupt_after_group(*args, **kwargs):
+        result = sample_gallery_group(*args, **kwargs)
+        webui_shared.state.interrupted = True
+        return result
+
+    interrupted_p = hires_p("Anima", 48, 48, firstpass_image=firstpass, batch_size=2,
+                            prompts=["cat", "dog"], negative_prompts=["neg", "neg"],
+                            hr_prompts=["cat", "dog"], hr_negative_prompts=["neg", "neg"], seeds=[12345, 12346])
+    with mock.patch.object(native_pipeline, "_can_parallel_batch", return_value=False), \
+         mock.patch.object(native_pipeline, "sample", side_effect=interrupt_after_group) as sampled, \
+         mock.patch.object(webui_shared.state, "interrupted", False):
+        partial, _, _ = toy_generate(interrupted_p)
+    checks["gallery hires: interruption keeps the completed group without starting additional groups"] = len(partial) == sampled.call_count == 1
+
+    with mock.patch.dict(webui_shared.opts.data, {"save_images_before_highres_fix": True, "batch_seed_exact_parity": True}), \
+            mock.patch.object(processing, "create_infotext", return_value="first pass") as info, \
+            mock.patch.object(processing.images, "save_image") as save:
+        for upscaler in ("Latent", "None"):
+            save.reset_mock()
+            info.reset_mock()
+            p = hires_p("Anima", 96, 96, upscaler, batch_size=2, save_samples=lambda: True, iteration=1, outpath_samples="base",
+                        prompts=["cat", "dog"], seeds=[81, 82], all_prompts=["a", "b", "cat", "dog"], all_seeds=[79, 80, 81, 82], all_subseeds=[1, 2, 3, 4])
+            vae = LatentVAE()
+            scaled = native_pipeline.upscale(p, family["Anima"], vae, lat5)
+            checks[f"native hires {upscaler}: save each first pass once with its own seed and prompt, reuse the pixel decode"] = (
+                [c[0] for c in vae.calls].count("decode") == 2
+                and [c.args[1:5] for c in save.call_args_list] == [("base", "", 81, "cat"), ("base", "", 82, "dog")]
+                and all(c.args[0].size == (8, 8) and c.kwargs["suffix"] == "-before-highres-fix" and c.kwargs["info"] == "first pass" for c in save.call_args_list)
+                and [c.kwargs for c in info.call_args_list] == [dict(iteration=1, position_in_batch=i) for i in range(2)]
+            )
+            save.reset_mock()
+            p.save_samples = lambda: False
+            vae = LatentVAE()
+            unchanged = native_pipeline.upscale(p, family["Anima"], vae, lat5)
+            checks[f"native hires {upscaler}: disabling samples skips the save and any extra decode without affecting the upscale"] = (
+                not save.called and torch.equal(unchanged, scaled) and (upscaler != "Latent" or not vae.calls)
+            )
+        for upscaler in ("Latent", "None"):
+            toy_generate(hires_p("Anima", 48, 48, upscaler, firstpass_image=firstpass, save_samples=lambda: True))
+        checks["native hires from the gallery never duplicates an existing first pass"] = not save.called
+
     original_passes = native_pipeline.passes
 
     def flagged_passes(p, *args, fail=False, **kwargs):
@@ -962,6 +1053,164 @@ def run_checks():
         native_pipeline.passes = original_passes
     checks["toy generate hires: p.is_hr_pass is True during the hires pass only and False after it, also when the hires pass fails"] = (
         flags == [False, True, False, True] and done is False and raised and failing.is_hr_pass is False)
+
+    from modules import extra_networks
+    from modules_forge import refiner_loras, refiner_stage
+    from modules_forge.forge_loader import ForgeSD
+
+    class RefinerTestEncoder(ToyEncoder):
+        def __init__(self, bias=0, fail=False):
+            self.bias = bias
+            self.fail = fail
+            self.prompts = []
+
+        def encode_from_tokens_scheduled(self, text):
+            self.prompts.append(text)
+            if self.fail:
+                raise RuntimeError("refiner CLIP failed")
+            encoded, = super().encode_from_tokens_scheduled(text)
+            return [[encoded[0] + self.bias, encoded[1]]]
+
+    refiner_base_key = "diffusion_model.scale"
+    refiner_wrapper_type = comfy.patcher_extension.WrappersMP.PREDICT_NOISE
+
+    def refiner_test_wrapper(executor, *args, **kwargs):
+        return executor(*args, **kwargs)
+
+    def refiner_test_script(p, **kwargs):
+        script_patcher = p.sd_model.forge_objects.unet.clone()
+        script_patcher.add_wrapper_with_key(refiner_wrapper_type, "test-script", refiner_test_wrapper)
+        p.sd_model.forge_objects.unet = script_patcher
+
+    def make_refiner_case(p):
+        model = p.sd_model
+        original = model.forge_objects_original = ForgeSD(model.forge_objects.unet, ToyEncoder(), LatentVAE(), None)
+        original.unet.set_model_patch(refiner_test_wrapper, "test-common-patch")
+        base = model.forge_objects_after_applying_lora = original.shallow_copy()
+        base.unet = original.unet.clone()
+        base.unet.add_patches({refiner_base_key: (torch.tensor(0.1),)}, strength_patch=0.5)
+        base.unet.model_options["reforge_lora_hook_specs"] = ["base hook"]
+        base.clip = RefinerTestEncoder()
+        model.forge_objects = base.shallow_copy()
+        model.current_lora_hash = "base lora"
+        p.disable_extra_networks = False
+        p.extra_network_data = extra_networks.parse_prompt("<lora:base:0.5>")[1]
+        p.hr_extra_network_data = extra_networks.parse_prompt("<lora:hires:0.3>")[1]
+        p.refiner_lora_replacement = "base=refined\nhires=hires_refined"
+        p._refiner_lora_rules = refiner_loras.parse_rules(p.refiner_lora_replacement)
+        p.refiner_switch_at = 0.5
+        p.scripts = types.SimpleNamespace(process_before_every_sampling=refiner_test_script)
+        return p
+
+    def run_refiner_case(p, *, fail_clip=False, skip_first_stage=False, hr_pass="second pass"):
+        activations, sampled = [], []
+        native_sample = sampling_host.sample_native
+        model = p.sd_model
+        base, active = model.forge_objects_after_applying_lora, model.forge_objects
+        base_extra, hr_extra = p.extra_network_data, p.hr_extra_network_data
+
+        def activate(processing, data):
+            name, multiplier = data["lora"][0].items
+            activations.append((name, tuple(processing.hr_extra_network_data["lora"][0].items)))
+            stage_objects = model.forge_objects_original.shallow_copy()
+            stage_objects.unet = stage_objects.unet.clone()
+            stage_objects.unet.add_patches({refiner_base_key: (torch.tensor(0.25),)}, strength_patch=float(multiplier))
+            stage_objects.unet.model_options["reforge_lora_hook_specs"] = ["refiner hook"]
+            stage_objects.clip = RefinerTestEncoder(bias=0.25, fail=fail_clip)
+            model.forge_objects_after_applying_lora = stage_objects
+            model.forge_objects = stage_objects.shallow_copy()
+            model.current_lora_hash = name
+
+        def trace_sample(unet, positive, negative, latent, **kwargs):
+            result = native_sample(unet, positive, negative, latent, **kwargs)
+            sampled.append((
+                p.sd_model.forge_objects.clip,
+                unet.get_model_object("model_sampling").shift,
+                unet.patches[refiner_base_key],
+                unet.model_options["reforge_lora_hook_specs"],
+                unet.get_wrappers(refiner_wrapper_type, "test-script"),
+                kwargs,
+                latent,
+                result,
+                positive[0][0],
+                negative[0][0],
+                unet.model_options["transformer_options"]["patches"]["test-common-patch"],
+            ))
+            if skip_first_stage:
+                webui_shared.state.skipped = True
+            return result
+
+        with mock.patch.object(refiner_stage.extra_networks, "activate", side_effect=activate), \
+             mock.patch.object(sampling_host, "sample_native", side_effect=trace_sample), \
+             mock.patch.object(webui_shared.state, "skipped", False), \
+             mock.patch.dict(webui_shared.opts.data, {"hires_fix_refiner_pass": hr_pass}):
+            if fail_clip:
+                try:
+                    toy_generate(p)
+                except RuntimeError as exc:
+                    assert str(exc) == "refiner CLIP failed"
+                else:
+                    raise AssertionError("refiner should propagate the encoder failure")
+                out = []
+            else:
+                out, _, _ = toy_generate(p)
+        assert model.forge_objects is active and model.forge_objects_after_applying_lora is base
+        assert model.current_lora_hash == "base lora"
+        assert not hasattr(p, "_refiner_lora_stack") and not hasattr(p, "_refiner_lora_active")
+        assert p.extra_network_data is base_extra and p.hr_extra_network_data is hr_extra
+        assert model.forge_objects_original.unet.get_model_object("model_sampling").shift == 3.0
+        return out, activations, sampled
+
+    refiner_case = make_refiner_case(toy_p(["cat", "dog"], shift=4.0))
+    refiner_out, refiner_activations, refiner_samples = run_refiner_case(refiner_case)
+    checks["native Anima LoRA refiner: group-specific encoding, fresh LoRA patches and a continuous latent without new noise"] = (
+        len(refiner_out) == 2 and len(refiner_samples) == 4
+        and refiner_activations == [("refined", ("hires", "0.3"))] * 2
+        and [s[0].prompts for s in refiner_samples[1::2]] == [["cat", "neg"], ["dog", "neg"]]
+        and all(s[1] == 4.0 and len(s[2]) == 1 and s[4] == s[10] == [refiner_test_wrapper] for s in refiner_samples)
+        and all(s1[8].shape == s2[8].shape and s1[9].shape == s2[9].shape
+                and torch.equal(s1[8] + 0.25, s2[8]) and torch.equal(s1[9] + 0.25, s2[9])
+                for s1, s2 in zip(refiner_samples[::2], refiner_samples[1::2]))
+        and [s[3] for s in refiner_samples] == [["base hook"], ["refiner hook"]] * 2
+        and [float(s[2][0][1][0]) for s in refiner_samples] == [torch.tensor(0.1).item(), 0.25] * 2
+        and [s[5]["seed"] for s in refiner_samples] == [12345, 12345, 12346, 12346]
+        and all(torch.equal(s1[7], s2[6]) and torch.count_nonzero(s2[5]["noise"]) == 0
+                and s1[5]["sigmas"][-1] == s2[5]["sigmas"][0]
+                for s1, s2 in zip(refiner_samples[::2], refiner_samples[1::2]))
+        and refiner_case.extra_generation_params["Refiner LoRA rules"] == refiner_case.refiner_lora_replacement
+    )
+    with_overrides = make_refiner_case(toy_p(
+        ["cat"], refiner_cfg_scale=2.0, refiner_sampler="DPM++ 2M", refiner_scheduler="Karras",
+    ))
+    _, _, override_samples = run_refiner_case(with_overrides)
+    checks["native Anima LoRA refiner combines the new conditions with its sampler, CFG and aligned scheduler"] = (
+        len(override_samples) == 2
+        and [s[5]["sampler"] for s in override_samples] == ["euler", "dpmpp_2m"]
+        and [s[5]["cfg"] for s in override_samples] == [4.0, 2.0]
+        and override_samples[0][5]["sigmas"][-1] == override_samples[1][5]["sigmas"][0]
+        and with_overrides.extra_generation_params["Refiner schedule type"] == "Karras"
+    )
+    refiner_hires = make_refiner_case(hires_p("Anima", 48, 48, shift=4.0, hr_shift=6.0, hr_prompts=["fox"], hr_negative_prompts=["other"]))
+    _, hr_activations, hr_samples = run_refiner_case(refiner_hires)
+    checks["native Anima LoRA refiner: hires rules and conditions follow the allowed pass and keep its shift"] = (
+        hr_activations == [("hires_refined", ("hires_refined", "0.3"))]
+        and len(hr_samples) == 3 and [s[1] for s in hr_samples] == [4.0, 6.0, 6.0]
+        and hr_samples[-1][0].prompts == ["fox", "other"]
+        and not refiner_hires.is_hr_pass
+    )
+    refiner_first = make_refiner_case(hires_p("Anima", 48, 48, shift=4.0, hr_shift=6.0))
+    _, first_activations, first_samples = run_refiner_case(refiner_first, hr_pass="first pass")
+    checks["native Anima LoRA refiner: first-pass mode leaves hires on the base LoRA"] = (
+        first_activations == [("refined", ("hires", "0.3"))]
+        and len(first_samples) == 3 and [s[3] for s in first_samples] == [["base hook"], ["refiner hook"], ["base hook"]]
+    )
+    refiner_skip = make_refiner_case(toy_p(["cat"]))
+    _, skip_activations, skip_samples = run_refiner_case(refiner_skip, skip_first_stage=True)
+    refiner_failure = make_refiner_case(toy_p(["cat"]))
+    _, failure_activations, failure_samples = run_refiner_case(refiner_failure, fail_clip=True)
+    checks["native Anima LoRA refiner: skip avoids activation and refiner CLIP errors restore base state"] = (
+        not skip_activations and len(skip_samples) == 1 and len(failure_activations) == len(failure_samples) == 1
+    )
 
     def krea2_hires(**fields):
         p = hires_p("Krea2", 64, 64, **fields)
@@ -1777,7 +2026,7 @@ def run_checks():
     checks["CN6: Qwen-Image 2.1 Fun is the model patch recipe qwen21_fun, found by the keys ModelPatchLoader tests for QwenImage21FunControl and not a ControlNet of the pinned loader, Qwen-Image 2.1 takes it and Qwen-Image does not"] = (
         family_hints.RECIPES["qwen21_fun"] == {"function": "model_patch.diffsynth_controlnet", "applies_to": "patch", "keys": ("control_img_in.weight", "control_blocks.0.img_mlp.out.weight")}
         and qwen21_found == (None, "qwen21_fun", {"patch": "qwen21_fun"}) and qwen21_built == [{"num_blocks": 1, "inner_dim": 8, "attention_head_dim": 4, "mlp_ratio": 2, "fused_mlp": True}]
-        and families.describe(by_name["QwenImage21"]).recipes == ("qwen21_fun",) and "qwen21_fun" not in families.describe(by_name["QwenImage"]).recipes
+        and families.describe(by_name["QwenImage21"]).recipes == ("qwen21_edit", "qwen21_fun") and "qwen21_fun" not in families.describe(by_name["QwenImage"]).recipes
         and qwen21_problems == [None, "qwen_image_2.1_fun_controlnet.safetensors is a model patch Qwen-Image has no recipe for"])
     checks["CN6: a Qwen-Image 2.1 Fun unit patches the model with QwenImageDiffsynthControlnet, with the model patch, the VAE, the image as IMAGE BHWC, the strength and the range"] = (
         qwen21_unet == "unet+qwen21_fun" and qwen21_called == [("unet", qwen21_loaded, "vae", [1, 32, 32, 3], 0.7, 0.1, 0.9, None, None)])
@@ -2589,11 +2838,11 @@ def run_checks():
         slots_lines = ref_generate(frames=22, variant="ref2va", reference_images=slotted.reference_images)[3]
     finally:
         minimax_h3.minimax_h3_reference_to_video = original_ref2va
-    checks["UI: reference slots for a family whose video recipe takes references, H3 ref2va by variant or DiT name and not fl2va, the filled slots reach ref2va in order, MOSS edit and Anima as before"] = (
+    checks["UI: reference slots for a family whose video recipe takes references, H3 ref2va by variant or DiT name and not fl2va, the filled slots reach ref2va in order, MOSS edit and Anima accept references"] = (
         family_ui.takes_references(h3, "ref2va") and not family_ui.takes_references(h3, "fl2va") and not family_ui.takes_references(h3, "None") and not family_ui.takes_references(h3)
         and family_ui.takes_references(h3, family_controls.detect_variant(h3, "/x/minimax_h3_ref2va_pruned_bf16.safetensors"))
         and not family_ui.takes_references(h3, family_controls.detect_variant(h3, "/x/minimax_h3_fl2va_pruned_bf16.safetensors"))
-        and family_ui.takes_references(moss) and family_ui.takes_references(moss, "turbo") and not family_ui.takes_references(family["Anima"]) and not family_ui.takes_references(family["Anima"], "turbo")
+        and family_ui.takes_references(moss) and family_ui.takes_references(moss, "turbo") and family_ui.takes_references(family["Anima"]) and family_ui.takes_references(family["Anima"], "turbo")
         and len(received) == 1 and list(received[0]) == ["ref_image_0", "ref_image_1"] and torch.equal(received[0]["ref_image_0"], as_loaded[1]) and torch.equal(received[0]["ref_image_1"], as_loaded[0])
         and slots_lines == [])
     p, image, seen, lines = ref_generate(frames=22, variant="ref2va", reference_images=[first_png])

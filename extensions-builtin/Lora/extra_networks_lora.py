@@ -49,7 +49,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
     def activate(self, p, params_list):
         from modules_forge import lora_hooks
 
-        additional = shared.opts.sd_lora
+        additional = "None" if getattr(p, "_refiner_lora_active", False) else shared.opts.sd_lora
 
         self.errors.clear()
         p._lora_hook_specs = []
@@ -175,7 +175,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
             set_cond_area = params.named.get("area", "default")
             default_uncond = "false" if mask_spec is not None else "true"
             apply_to_uncond = str(params.named.get("uncond", default_uncond)).strip().lower() not in ("false", "0", "no", "off")
-            subprompt_index = int(params.named["subprompt"]) if "subprompt" in params.named else _infer_subprompt_index(p, name)
+            subprompt_index = int(params.named["subprompt"]) if "subprompt" in params.named else _infer_subprompt_index(p, getattr(params, "refiner_source_name", name))
 
             try:
                 model_dirs.ensure_file_volume_available(net_on_disk.filename, label="LoRA", fresh=True)
@@ -187,6 +187,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                     lora_sd = lora_hooks.load_lora_state_dict(net_on_disk.filename)
                     mask_te_notice = any(k.startswith(("lora_te", "text_encoder", "clip_")) or ".text_model." in k for k in lora_sd)
                 model_dirs.ensure_file_volume_available(net_on_disk.filename, label="LoRA", fresh=True)
+                active_unet = getattr(getattr(getattr(p, "sd_model", None), "forge_objects", None), "unet", None)
                 hook_group = lora_hooks.build_lora_hook_group(
                     net_on_disk.filename,
                     strength_model=unet_multiplier,
@@ -194,6 +195,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                     keyframes=keyframes,
                     curve=curve,
                     total_steps=sched_steps,
+                    model=active_unet,
                 )
                 low_hg = None
                 if expert in ("low", "both"):
@@ -204,6 +206,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                         keyframes=keyframes,
                         curve=curve,
                         total_steps=sched_steps,
+                        model=active_unet,
                     )
             except OSError as e:
                 logging.warning(

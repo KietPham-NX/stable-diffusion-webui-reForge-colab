@@ -6,7 +6,6 @@ from PIL import Image
 from modules import devices, images, sd_vae_approx, sd_samplers, sd_vae_taesd, shared, sd_models
 from modules.shared import opts, state
 from modules_forge.forge_sampler import sampling_prepare, sampling_cleanup
-from modules import extra_networks
 from modules_forge.sampling_host import scoped_torch_hijack
 
 SamplerDataTuple = namedtuple('SamplerData', ['name', 'constructor', 'aliases', 'options'])
@@ -92,11 +91,9 @@ def samples_to_images_tensor(sample, approximation=None, model=None):
 
 
 def single_sample_to_image(sample, approximation=None):
-    x_sample = samples_to_images_tensor(sample.unsqueeze(0), approximation)[0] * 0.5 + 0.5
-
-    x_sample = torch.clamp(x_sample, min=0.0, max=1.0)
-    x_sample = 255. * np.moveaxis(x_sample.cpu().numpy(), 0, 2)
-    x_sample = x_sample.astype(np.uint8)
+    x_sample = samples_to_images_tensor(sample.unsqueeze(0), approximation)[0]
+    x_sample = x_sample.float().mul(0.5).add_(0.5).clamp_(0.0, 1.0).mul_(255.0).to(torch.uint8)
+    x_sample = x_sample.permute(1, 2, 0).contiguous().cpu().numpy()
 
     return Image.fromarray(x_sample)
 
@@ -128,7 +125,7 @@ def images_tensor_to_samples(image, approximation=None, model=None):
 
         image = image.to(shared.device, dtype=devices.dtype_vae)
         image = image * 2 - 1
-        if len(image) > 1:
+        if len(image) > 1 and getattr(opts, 'batch_seed_exact_parity', True):
             x_latent = torch.stack([
                 model.get_first_stage_encoding(
                     model.encode_first_stage(torch.unsqueeze(img, 0))
@@ -144,8 +141,10 @@ def images_tensor_to_samples(image, approximation=None, model=None):
 def store_latent(decoded):
     state.current_latent = decoded
 
-    if opts.live_previews_enable and opts.show_progress_every_n_steps > 0 and shared.state.sampling_step % opts.show_progress_every_n_steps == 0:
-        if not shared.parallel_processing_allowed:
+    if opts.live_previews_enable and not shared.parallel_processing_allowed:
+        from modules.shared_state import live_preview_interval
+        interval = live_preview_interval(shared.state.sampling_steps)
+        if interval > 0 and shared.state.sampling_step % interval == 0:
             shared.state.assign_current_image(sample_to_image(decoded))
 
 
@@ -265,11 +264,12 @@ def apply_refiner(cfg_denoiser, x, sigma=None):
 
     need_ckpt = refiner_checkpoint_info is not None and shared.sd_model.sd_checkpoint_info != refiner_checkpoint_info
     need_cfg = refiner_cfg is not None and not getattr(cfg_denoiser, "_refiner_cfg_applied", False)
+    need_loras = bool(getattr(cfg_denoiser.p, "_refiner_lora_rules", ())) and not getattr(cfg_denoiser.p, "_refiner_lora_active", False)
 
     if refiner_switch_at is not None and completed_ratio < refiner_switch_at:
         return False
 
-    if not need_ckpt and not need_cfg:
+    if not need_ckpt and not need_cfg and not need_loras:
         return False
 
     if not refiner_allowed_for_pass(cfg_denoiser.p):
@@ -280,23 +280,20 @@ def apply_refiner(cfg_denoiser, x, sigma=None):
         cfg_denoiser._refiner_cfg_scale = refiner_cfg
         record_refiner_params(cfg_denoiser.p, switch_at=refiner_switch_at, cfg=refiner_cfg)
 
-    if not need_ckpt:
+    if not need_ckpt and not need_loras:
         return False
 
-    cfg_denoiser.p.extra_generation_params['Refiner'] = refiner_checkpoint_info.short_title
-    cfg_denoiser.p.extra_generation_params['Refiner switch at'] = refiner_switch_at
-
+    from modules_forge import refiner_stage
     sampling_cleanup(sd_models.model_data.get_sd_model().forge_objects.unet)
+    if need_ckpt:
+        record_refiner_params(cfg_denoiser.p, switch_at=refiner_switch_at, ckpt_info=refiner_checkpoint_info)
+        with sd_models.SkipWritingToConfig():
+            sd_models.reload_model_weights(info=refiner_checkpoint_info)
+        from modules_forge import args_parser, torch_compile
+        torch_compile.reconcile(sd_models.model_data.get_sd_model(), args_parser.args)
+        torch_compile.new_batch(sd_models.model_data.get_sd_model())
 
-    with sd_models.SkipWritingToConfig():
-        sd_models.reload_model_weights(info=refiner_checkpoint_info)
-    from modules_forge import args_parser, torch_compile
-    torch_compile.reconcile(sd_models.model_data.get_sd_model(), args_parser.args)
-    torch_compile.new_batch(sd_models.model_data.get_sd_model())
-
-    if not cfg_denoiser.p.disable_extra_networks:
-        extra_networks.activate(cfg_denoiser.p, cfg_denoiser.p.extra_network_data)
-
+    refiner_stage.activate(cfg_denoiser.p)
     cfg_denoiser.p.setup_conds()
     p = cfg_denoiser.p
     sd_model = sd_models.model_data.get_sd_model()
@@ -305,6 +302,19 @@ def apply_refiner(cfg_denoiser, x, sigma=None):
     from modules_forge import sampling_link
     processing.apply_token_merging(sd_model, p.get_token_merging_ratio(for_hr=getattr(p, "is_hr_pass", False)))
     sampling_link.patch_unet(p, is_refiner=True)
+    if getattr(p, "sampler_noise_scheduler_override", None) is None:
+        from modules import sd_schedulers
+
+        _, _, ref_scheduler = get_refiner_overrides(p)
+        hires = getattr(p, "is_hr_pass", False)
+        base_schedule = getattr(p, "scheduler", None)
+        schedule = (getattr(p, "hr_scheduler", None) if hires else None) or base_schedule
+        if schedule == "Use same scheduler":
+            schedule = base_schedule
+        entry = sd_schedulers.schedulers_map.get(ref_scheduler or schedule)
+        if entry is not None and entry.name == "flow_match":
+            unet = sd_model.forge_objects.unet
+            sd_schedulers.require_flow_match_compatible(unet.get_model_object("model_sampling"))
     prev_hook_state = getattr(cfg_denoiser, "_refiner_hook_state", None)
     if prev_hook_state is not None:
         cfg_denoiser._refiner_hook_state = None
@@ -415,6 +425,15 @@ class Sampler:
             return self.last_latent
         except InterruptedException:
             return self.last_latent
+        finally:
+            cfg = self.model_wrap_cfg
+            if cfg is not None:
+                rc = getattr(cfg, "_row_conds_cache", None)
+                if rc is not None and hasattr(rc, "entry"):
+                    rc.entry = None
+                cfg._cached_blend_masks = None
+                cfg._cached_base_mo = None
+                cfg._cached_base_mo_refs = None
 
     def number_of_needed_noises(self, p):
         return p.steps

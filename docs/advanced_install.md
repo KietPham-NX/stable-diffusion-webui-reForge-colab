@@ -4,9 +4,13 @@ What the launcher (`modules/launch_utils.py`) installs and how to change it. For
 
 ## Python
 
-- 3.12 is recommended, 3.11 also works. Outside 3.11 to 3.14 the launcher prints a warning (it does not stop), `--skip-python-version-check` hides it.
-- On Linux, 3.13 and 3.14 also work, but numpy 1.26.4 (and pillow 10.4.0 on 3.14) have no wheels for them and are built from source, so you need gcc and the Python development headers. On 3.13 and 3.14 the launcher sets `CFLAGS=-Wno-error=incompatible-pointer-types` for that build.
-- 3.15 is not supported yet: numpy stays at 1.26.4 (scipy for 3.15 needs numpy 2).
+- 3.12 is recommended, 3.11 also works. Outside 3.11 to 3.15 the launcher prints a warning (it does not stop), `--skip-python-version-check` hides it.
+- 3.13 and 3.14 are supported on Linux and Windows using NumPy 2 (`numpy==2.3.5`, `pillow==11.3.0`, `blendmodes==2025`, `scikit-image==0.26.0` on 3.14). On Linux, the launcher sets `CFLAGS=-Wno-error=incompatible-pointer-types` for any extension that compiles older C code.
+- 3.15 support is experimental (`numpy==2.5.5`, `pillow==13.0.0`, `blendmodes==2025`): the launcher prints a startup notice because official `cp315` wheels are not yet published on PyPI for three libraries, so users on 3.15 currently need to compile them manually from source into the venv:
+  - `kornia-rs` (Rust + `maturin build --release --no-default-features` with `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1`).
+  - `onnxruntime-gpu` (CMake + CUDA/cuDNN, used by extensions such as ADetailer, ControlNet preprocessors, RemBG, and InsightFace).
+  - `scikit-image` (`0.26.0` built from source with Cython and Meson, or alternatively install the pre-release wheel with `pip install --pre scikit-image==0.27.0rc1`).
+  - Optional CUDA acceleration packages (`cublas-ops`, `sageattention`, `sageattn3`, `flash-attn`) also require source builds on 3.15 until `cp315` wheels exist, and proprietary `nvidia-vfx` has no `cp315` wheel yet.
 - Windows 7 is not supported: Python 3.11 does not run on it.
 
 ## Gradio and the venv
@@ -30,6 +34,13 @@ The launcher installs torch only when torch or torchvision are missing, or with 
 
 The launcher installs xformers only with `--xformers` (`--reinstall-xformers` installs it again). The default package is `xformers==0.0.36 mslk==1.4.0` from the cu134 index, installed with `--no-deps`, and it needs torch 2.15. With any other installed torch it is skipped with a message, unless `XFORMERS_PACKAGE` is set. Without `--xformers` (or `--force-enable-xformers`, which uses an installed xformers without installing it) the backend runs with xformers disabled.
 
+## Triton on Windows and attention wheels
+
+- **Triton on Windows (`triton-windows`)**: PyTorch Windows wheels do not bundle Triton (unlike Linux wheels, which pull `triton` automatically). On Windows (excluding `--use-ipex`, `--always-cpu`, and `+cpu`/`+xpu` torch builds), the launcher automatically installs `triton-windows` matched to the installed PyTorch (`triton-windows>=3.9.0,<3.10` for torch 2.15 on Python 3.11–3.15 using PyPI's `cp311`/`cp312-abi3` wheels, or `triton-windows>=3.8.0,<3.9` for legacy torch 2.14 on Python 3.11–3.14). This enables SageAttention, `torch.compile` (Inductor), SDNQ Triton kernels, and `UnlockedFP32Linear` out of the box without installing Visual Studio. Set `TRITON_WINDOWS_PACKAGE` to override the spec, or `TRITON_WINDOWS_PACKAGE=0` to disable automatic installation.
+- **SageAttention 2 (`--use-sage-attention`)**: when `--use-sage-attention` is passed and `sageattention` is not yet installed, on Windows x86_64 with PyTorch >= 2.10 (`cu13*` or `cu12*`) the launcher automatically installs the reproducible ABI3 / libtorch-stable-ABI wheel (`v2.2.0-windows.post6`) from `woct0rdho/SageAttention` (supports Python 3.11–3.15, SM 80/89/90/120, and head dim 256). On Linux, no prebuilt `torch 2.15 + cu134` wheel exists yet: compile from `thu-ml/SageAttention` or set `SAGEATTENTION_PACKAGE` (alternatively, `--use-ck-attention` is built in via `comfy-kitchen`).
+- **FlashAttention 2 (`--use-flash-attention`)**: when `--use-flash-attention` is passed and `flash_attn` is not yet installed, on Windows and Linux x86_64 with the default `torch 2.15 + cu134` (Python 3.11–3.15) the launcher automatically installs the matching `flash-attn 2.8.3` wheel from `mjun0812/flash-attention-prebuild-wheels` (`v1.6.1` on Windows, `v1.5.0` `manylinux_2_28` on Linux). Set `FLASH_ATTN_PACKAGE` to install a different build.
+- **SageAttention 3 (`--use-sage-attention3`)**: no reliable `torch 2.15 + cu134` prebuilt wheel exists yet; Blackwell users need to compile `sageattention3_blackwell/` from `thu-ml/SageAttention`.
+
 ## Another torch build (CUDA 11, older drivers)
 
 Two environment variables change the torch install. Set them in `webui-user.bat` (`set NAME=value`) or `webui-user.sh` (`export NAME="value"`), and add `--reinstall-torch` if torch is already installed.
@@ -44,11 +55,27 @@ Setting either variable also turns off the automatic choice for GPUs older than 
 - xformers is skipped unless `XFORMERS_PACKAGE` names a build that matches that torch.
 - The comfy-kitchen CUDA kernels are disabled and the warning is printed on every startup, because the build is older than CUDA 13.0.
 
+## CPU use and PyTorch dependencies
+
+To run on CPU, pass `--always-cpu --skip-torch-cuda-test`. The first flag selects the CPU for inference. The second skips the launcher's GPU check. These flags leave the installed wheels in place. For a CPU-only installation, select CPU wheels when setting up the environment. To switch an existing environment, use the explicit `TORCH_COMMAND` and `--reinstall-torch` route above with a matching set of wheels.
+
+After PyTorch selection, dependency installs through `launch.run_pip` and [extension installers](extensions_contract.md#installation) preserve the installed versions of `torch`, `torchvision` and `torchaudio`, including CPU, CUDA and other build tags. An incompatible dependency fails resolution. Choose a compatible extension release or change the PyTorch build yourself. Packages that are absent, such as optional `torchaudio`, remain available for installation when required.
+
 ## Intel Arc (XPU) and DirectML
 
 `--use-ipex` installs the PyTorch XPU build (`torch 2.15.0+xpu` from https://download.pytorch.org/whl/xpu, set `TORCH_INDEX_URL` or `TORCH_COMMAND` to change it) and the backend runs on the Intel GPU through the native XPU support of PyTorch, without intel-extension-for-pytorch. A venv that already has a CUDA torch needs `--reinstall-torch` once. It has not been tested on Intel hardware yet: if something fails, please open an issue with the console log.
 
 DirectML is not supported by the reforge_comfy backend: use the `main-pre-newbackend` branch (`git checkout main-pre-newbackend`). `--directml` is ignored with a warning.
+
+## Using uv
+
+Optional opt-in support for [uv](https://docs.astral.sh/uv/) speeds up initial virtual environment creation and package installation without changing default `venv`/`pip` behavior for existing installs.
+
+- **Enable**: install `uv` on your `PATH`, then either set `export USE_UV=1` in `webui-user.sh` (`set USE_UV=1` in `webui-user.bat`) or add `--use-uv` to `COMMANDLINE_ARGS` / CLI arguments. Accepted truthy values for `USE_UV` are `1`, `true`, `yes`, and `on`.
+- **Force standard pip/venv**: set `USE_UV=0` (`false`, `no`, or `off`) to disable `uv` even if `--use-uv` is present in `COMMANDLINE_ARGS`.
+- **Custom binary**: set `UV_BIN` (or `UV`) to point to a specific `uv` executable if it is not on `PATH`.
+- **Venv creation**: when creating a new venv, `webui.sh` and `webui.bat` run `uv venv --python <python> --seed <venv_dir>`. The `--seed` flag keeps `pip` installed inside the venv so third-party extensions that invoke `python -m pip` directly keep working.
+- **Package installs and fallback**: `modules/launch_utils.py` routes `TORCH_COMMAND` (`pip ...`), core requirements, and extension `run_pip()` calls through `uv pip --python <venv_python>`, strips pip-only `--prefer-binary`, translates `-I`/`--ignore-installed` to `--reinstall`, adds `--index-strategy unsafe-best-match` when `--extra-index-url` is used (so CUDA wheels resolve across PyPI and PyTorch indexes), and forwards `PIP_CONSTRAINT` into `UV_CONSTRAINT`. If `uv` is missing, a pip subcommand is unsupported by `uv pip`, or an extension passes a pip-only flag that `uv pip` rejects, the launcher logs a warning and falls back to `python -m pip` automatically.
 
 ## Old `repositories/` folders
 

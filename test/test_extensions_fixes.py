@@ -43,12 +43,15 @@ def extensions_checks():
         len(masks) == 2 and len(overlay_images) == 2
     )
 
-    # 2. UpscalerScuNET downloads PSNR path (model_url2) and offloads model in finally
+    # 2. UpscalerScuNET downloads PSNR path (model_url2), caches on CPU, offloads in finally, and stays resident in upscaler_session
+    from modules import upscaler_utils
     scunet_mod = load_module("test_scunet_mod", "extensions-builtin", "ScuNET", "scripts", "scunet_model.py")
     with tempfile.TemporaryDirectory() as tdir, \
             mock.patch("modules.upscaler.Upscaler.find_models", return_value=[]):
         ups_scu = scunet_mod.UpscalerScuNET(tdir)
         url_calls = []
+        scu_load_devs = []
+        scu_dev = object()
 
         class RecordingModel:
             def __init__(self):
@@ -60,14 +63,19 @@ def extensions_checks():
 
         rec_scu = RecordingModel()
         dummy_img = Image.new("RGB", (8, 8))
+        scu_prefer_half = []
         with mock.patch.object(modelloader, "load_file_from_url", side_effect=lambda url, **kw: (url_calls.append((url, kw)), "/tmp/scunet_psnr.pth")[1]), \
-                mock.patch.object(modelloader, "load_spandrel_model", return_value=rec_scu):
+                mock.patch.object(modelloader, "load_spandrel_model", side_effect=lambda path, device=None, prefer_half=False, **kw: (scu_load_devs.append(device), scu_prefer_half.append(prefer_half), rec_scu)[2]), \
+                mock.patch.dict(shared.opts.data, {"prefer_fp16_upscalers": True}):
             loaded = ups_scu.load_model(ups_scu.model_url2)
-        assert loaded is rec_scu
+            loaded2 = ups_scu.load_model(ups_scu.model_url2)
+        assert loaded is rec_scu and loaded2 is rec_scu and scu_prefer_half == [True]
 
         rec_err = RecordingModel()
-        with mock.patch.object(ups_scu, "load_model", side_effect=[rec_scu, rec_err]), \
-                mock.patch("modules.upscaler_utils.upscale_2", side_effect=[dummy_img, RuntimeError("scu boom")]), \
+        with mock.patch.object(devices, "get_device_for", return_value=scu_dev), \
+                mock.patch.object(ups_scu, "load_model", side_effect=[rec_scu, rec_err]), \
+                mock.patch("modules.upscaler_utils.upscale_with_model", side_effect=[dummy_img, RuntimeError("scu boom")]), \
+                mock.patch("modules_forge.forge_util.prepare_free_memory") as prep_scu, \
                 mock.patch.dict(shared.opts.data, {"SCUNET_tile": 256, "SCUNET_tile_overlap": 8}), \
                 mock.patch.object(devices, "torch_gc") as gc_mock:
             out_ok = ups_scu.do_upscale(dummy_img, ups_scu.model_url2)
@@ -76,13 +84,33 @@ def extensions_checks():
                 ups_scu.do_upscale(dummy_img, ups_scu.model_url2)
             except RuntimeError:
                 err_raised = True
-        checks["UpscalerScuNET downloads PSNR URL and offloads model back to CPU in finally"] = (
-            url_calls == [(ups_scu.model_url2, {"model_dir": ups_scu.model_download_path, "file_name": "scunet_color_real_psnr.pth"})]
+
+        rec_batch = RecordingModel()
+        with mock.patch.object(devices, "get_device_for", return_value=scu_dev), \
+                mock.patch.object(ups_scu, "load_model", return_value=rec_batch), \
+                mock.patch("modules.upscaler_utils.upscale_with_model", return_value=dummy_img), \
+                mock.patch("modules_forge.forge_util.prepare_free_memory") as prep_batch, \
+                mock.patch.dict(shared.opts.data, {"SCUNET_tile": 256, "SCUNET_tile_overlap": 8}), \
+                mock.patch.object(devices, "torch_gc") as gc_batch:
+            with upscaler_utils.upscaler_session():
+                ups_scu.do_upscale(dummy_img, ups_scu.model_url2)
+                ups_scu.do_upscale(dummy_img, ups_scu.model_url2)
+                ups_scu.do_upscale(dummy_img, ups_scu.model_url2)
+        checks["UpscalerScuNET downloads PSNR URL, caches on CPU, offloads in finally, and batches in upscaler_session"] = (
+            url_calls == [
+                (ups_scu.model_url2, {"model_dir": ups_scu.model_download_path, "file_name": "scunet_color_real_psnr.pth"}),
+                (ups_scu.model_url2, {"model_dir": ups_scu.model_download_path, "file_name": "scunet_color_real_psnr.pth"}),
+            ]
+            and scu_load_devs == [devices.cpu]
             and out_ok is dummy_img
             and err_raised
-            and rec_scu.moves == [devices.cpu]
-            and rec_err.moves == [devices.cpu]
-            and gc_mock.call_count == 4
+            and rec_scu.moves == [scu_dev, devices.cpu]
+            and rec_err.moves == [scu_dev, devices.cpu]
+            and prep_scu.call_count == 2
+            and gc_mock.call_count == 2
+            and rec_batch.moves == [scu_dev, devices.cpu]
+            and prep_batch.call_count == 1
+            and gc_batch.call_count == 1
         )
 
     # 3. UpscalerSwinIR tracks SWIN_torch_compile in cache key, loads on CPU, and offloads on exit
@@ -109,24 +137,28 @@ def extensions_checks():
 
         created = []
 
+        swin_prefer_half = []
+
         def fake_load_spandrel(path, device=None, prefer_half=False, expected_architecture=None):
             swin_loads.append(device)
+            swin_prefer_half.append(prefer_half)
             inst = FakeSwin()
             created.append(inst)
             return inst
 
         with mock.patch.object(ups_swin, "_get_device", return_value=fake_dev), \
                 mock.patch.object(modelloader, "load_spandrel_model", side_effect=fake_load_spandrel), \
-                mock.patch("modules.upscaler_utils.upscale_2", return_value=dummy_img), \
+                mock.patch("modules.upscaler_utils.upscale_with_model", return_value=dummy_img), \
                 mock.patch("modules_forge.forge_util.prepare_free_memory"), \
                 mock.patch.object(devices, "torch_gc"):
-            with mock.patch.dict(shared.opts.data, {"SWIN_tile": 192, "SWIN_tile_overlap": 8, "SWIN_torch_compile": False}):
+            with mock.patch.dict(shared.opts.data, {"SWIN_tile": 192, "SWIN_tile_overlap": 8, "SWIN_torch_compile": False, "prefer_fp16_upscalers": False}):
                 ups_swin.do_upscale(dummy_img, "swin.pth")
                 ups_swin.do_upscale(dummy_img, "swin.pth")
-            with mock.patch.dict(shared.opts.data, {"SWIN_tile": 192, "SWIN_tile_overlap": 8, "SWIN_torch_compile": True}):
+            with mock.patch.dict(shared.opts.data, {"SWIN_tile": 192, "SWIN_tile_overlap": 8, "SWIN_torch_compile": True, "prefer_fp16_upscalers": True}):
                 ups_swin.do_upscale(dummy_img, "swin.pth")
         checks["UpscalerSwinIR keys cache on SWIN_torch_compile, loads on CPU, and offloads after upscale"] = (
             swin_loads == [devices.cpu, devices.cpu]
+            and swin_prefer_half == [False, True]
             and len(created) == 2
             and created[0].compiled == 0
             and created[1].compiled == 1

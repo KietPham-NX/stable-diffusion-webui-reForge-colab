@@ -2,6 +2,7 @@ import collections
 import os
 import sys
 import threading
+import time
 import enum
 
 import torch
@@ -104,6 +105,9 @@ model_dir = "Stable-diffusion"
 model_path = os.path.abspath(os.path.join(paths.models_path, model_dir))
 
 _CATALOG_LOCK = threading.RLock()
+_CHECKPOINT_READY = threading.Condition(_CATALOG_LOCK)
+_EMPTY_CATALOG_GRACE = 5.0
+_checkpoint_grace_until = 0.0
 checkpoints_list = {}
 checkpoint_aliases = {}
 checkpoint_alisases = checkpoint_aliases  # for compatibility with old name
@@ -308,10 +312,179 @@ def _wrap_storage_read_error(path, exc):
     return OSError(msg)
 
 
-def list_models():
+DEFAULT_CLASSIC_CHECKPOINT_URL = "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors"
+DEFAULT_CLASSIC_CHECKPOINT_NAME = "NoobAI-XL-v1.1.safetensors"
+
+# Downloaded in dependency order (VAE -> TE -> DiT) so an interrupted or failed
+# download leaves dit_entries empty and automatically resumes on the next launch
+# without re-downloading files that already finished.
+DEFAULT_ANIMA_FILES = (
+    (
+        "vae",
+        "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors",
+        "qwen_image_vae.safetensors",
+    ),
+    (
+        "text_encoder",
+        "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors",
+        "qwen_3_06b_base.safetensors",
+    ),
+    (
+        "diffusion_model",
+        "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-base-v1.0.safetensors",
+        "anima-base-v1.0.safetensors",
+    ),
+)
+
+
+def _safetensors_file_state(path):
+    """Classify a model file as 'missing', 'empty', 'valid', or 'corrupt' without loading tensors."""
+    from modules import util
+    try:
+        if not model_dirs.is_path_volume_available(path, fresh=False) or not os.path.isfile(path):
+            return "missing"
+        size = os.path.getsize(path)
+    except OSError:
+        return "missing"
+    if size == 0:
+        return "empty"
+    if not path.lower().endswith(".safetensors"):
+        return "valid"
+    try:
+        util.validate_safetensors_file(path)
+    except Exception:
+        return "corrupt"
+    return "valid"
+
+
+def _find_existing_role_file(role, filename, search_roots, entries):
+    roots = model_dirs.dedupe_real(search_roots)
+    for root in roots:
+        candidate = os.path.join(root, filename)
+        if _safetensors_file_state(candidate) == "valid":
+            return candidate
+
+    target_base = filename.lower()
+    target_stem = os.path.splitext(filename)[0].lower()
+    for entry in (entries or {}).values():
+        fpath = entry.get("file")
+        if not fpath:
+            continue
+        if model_dirs.matching_root(os.path.abspath(fpath), roots) is None:
+            continue
+        base = os.path.basename(fpath).lower()
+        stem = os.path.splitext(base)[0]
+        if base == target_base or (stem == target_stem and entry.get("role") == role):
+            if _safetensors_file_state(fpath) == "valid":
+                return fpath
+    return None
+
+
+def _find_corrupt_role_file(filename, search_roots):
+    for root in model_dirs.dedupe_real(search_roots):
+        candidate = os.path.join(root, filename)
+        if _safetensors_file_state(candidate) == "corrupt":
+            return candidate
+    return None
+
+
+def _pick_default_download_dir(configured_dirs, default_dir, role):
+    seen = set()
+    for raw in [*configured_dirs, default_dir]:
+        if not raw:
+            continue
+        key = catalog_scan.normalize_origin_key(raw)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        st = model_dirs.probe_path(raw, check_write=True, role=role)
+        if st.ok:
+            return st.normalized
+        if raw == default_dir:
+            model_dirs._warn_once(st, context="model download dir")
+    return None
+
+
+def _download_default_anima_models(entries, diff_dirs, te_dirs, vae_dirs):
+    default_dirs = {
+        "diffusion_model": os.path.join(paths.models_path, "diffusion_models"),
+        "text_encoder": os.path.join(paths.models_path, "text_encoders"),
+        "vae": os.path.join(paths.models_path, "VAE"),
+    }
+    configured_dirs = {
+        "diffusion_model": diff_dirs,
+        "text_encoder": te_dirs,
+        "vae": vae_dirs,
+    }
+    search_roots = {
+        "diffusion_model": [*diff_dirs, os.path.join(paths.models_path, "diffusion_models"), os.path.join(paths.models_path, "unet")],
+        "text_encoder": [*te_dirs, os.path.join(paths.models_path, "text_encoders")],
+        "vae": [*vae_dirs, os.path.join(paths.models_path, "VAE"), os.path.join(paths.models_path, "vae")],
+    }
+
+    pending = []
+    for role, url, filename in DEFAULT_ANIMA_FILES:
+        if role != "diffusion_model":
+            existing = _find_existing_role_file(role, filename, search_roots[role], entries)
+            if existing is not None:
+                log.info("[sd_models] Default Anima %s '%s' already present at '%s'; skipping download.", role, filename, existing)
+                continue
+        corrupt = _find_corrupt_role_file(filename, search_roots[role])
+        if corrupt is not None:
+            msg = (
+                f"[sd_models] Skipping automatic default Anima download: existing {role} file '{corrupt}' "
+                "is truncated or invalid safetensors. Remove or replace it to allow automatic download."
+            )
+            log.warning(msg)
+            print(msg, file=sys.stderr)
+            return {}
+        pending.append((role, url, filename))
+
+    if not pending:
+        return {}
+
+    needed_names = ", ".join(filename for _role, _url, filename in pending)
+    print(f"[sd_models] No checkpoints or diffusion models found. Downloading default Anima Base 1.0 files: {needed_names}")
+
+    downloaded = {}
+    for role, url, filename in pending:
+        target_dir = _pick_default_download_dir(configured_dirs[role], default_dirs[role], role)
+        if not target_dir:
+            log.warning("[sd_models] Skipping remaining default Anima downloads because target directory for %s is unavailable.", role)
+            return downloaded
+        dest_path = os.path.join(target_dir, filename)
+        dest_state = _safetensors_file_state(dest_path)
+        if dest_state == "corrupt":
+            msg = (
+                f"[sd_models] Skipping remaining default Anima downloads: existing {role} file '{dest_path}' "
+                "is truncated or invalid safetensors. Remove or replace it to allow automatic download."
+            )
+            log.warning(msg)
+            print(msg, file=sys.stderr)
+            return downloaded
+        try:
+            if dest_state == "empty":
+                path = modelloader.load_file_from_url(url, model_dir=target_dir, file_name=filename, re_download=True)
+            else:
+                path = modelloader.load_file_from_url(url, model_dir=target_dir, file_name=filename)
+        except Exception as exc:
+            log.warning("[sd_models] Failed downloading default Anima %s '%s' into '%s': %s", role, filename, target_dir, exc)
+            return downloaded
+        if not path or _safetensors_file_state(path) != "valid":
+            msg = f"[sd_models] Default Anima {role} download at '{path}' is empty or invalid safetensors; stopping remaining downloads."
+            log.warning(msg)
+            print(msg, file=sys.stderr)
+            return downloaded
+        downloaded[role] = path
+
+    return downloaded
+
+
+def list_models(*, _retry_for=None):
+    """Build a new snapshot. A recovery belongs to the original build, never a newer Refresh."""
     global checkpoints_list, checkpoint_aliases, checkpoint_alisases
 
-    build_seq = catalog_scan.begin_catalog_build("checkpoint")
+    build_seq = _retry_for if _retry_for is not None else catalog_scan.begin_catalog_build("checkpoint")
     prev_checkpoints = checkpoints_list
 
     cmd_ckpt = shared.cmd_opts.ckpt
@@ -325,10 +498,12 @@ def list_models():
             except OSError as exc:
                 log.warning("[sd_models] Cannot access --ckpt path '%s': %s", cmd_ckpt, exc)
 
-    if shared.cmd_opts.no_download_sd_model or cmd_ckpt != shared.sd_model_file or cmd_ckpt_exists:
-        model_url = None
-    else:
-        model_url = "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors"
+    allow_default_download = not (
+        _retry_for is not None
+        or shared.cmd_opts.no_download_sd_model
+        or cmd_ckpt != shared.sd_model_file
+        or cmd_ckpt_exists
+    )
 
     ckpt_dirs = model_dirs.ckpt_extra_dirs()
     diff_dirs = model_dirs.diffusion_models_dirs()
@@ -357,11 +532,12 @@ def list_models():
         excluded_suffixes=[".vae.ckpt", ".vae.safetensors"],
         skip_hidden=not getattr(shared.opts, "list_hidden_files", True),
         warn_unavailable=False,
-        prune_others=True,
+        prune_others=_retry_for is None,
         entry_builder=_build_ckpt_entry,
         task_key_extra="checkpoint_info",
     )
 
+    stalled = {r.origin for r in scan_results if r.code == "timeout"}
     scanned_ckpts = []
     seen_scanned_real = set()
     busy_origins = []
@@ -392,13 +568,19 @@ def list_models():
     if shared.opts.dit_checkpoints:
         from modules_forge import model_index
         entries = model_index.index()
+        diff_roots = [*diff_dirs, *(os.path.join(paths.models_path, d) for d in model_index.FOLDERS["diffusion_model"])]
+        stalled.update(h.origin for h in catalog_scan.has_unhealthy_origins("model_index", [*origins, *diff_roots]) if h.code == "timeout")
         # a checkpoint of a class the hints reject (3D, segmentation, detection...) stays out of the list
-        rejected = {path for path, entry in entries.items() if entry.get('cls') and model_index.family(entry).rejected}
-        scanned_ckpts = [item for item in scanned_ckpts if item[0] not in rejected]
+        detected = {path: model_index.family(entry) for path, entry in entries.items() if entry.get('cls')}
+        scanned_ckpts = [item for item in scanned_ckpts if not getattr(detected.get(item[0]), "rejected", False)]
+        # Keep the header classification with the snapshot for deferred UI filtering.
+        # Do not tag classic checkpoints as native or rescan files for each LoRA.
+        for real_file, _, ckpt_info in scanned_ckpts:
+            ckpt_info.catalog_family = detected.get(real_file)
         dit_entries = model_index.diffusion_models(entries)
 
     downloaded_models = []
-    if model_url is not None and len(scanned_ckpts) == 0:
+    if allow_default_download and len(scanned_ckpts) == 0:
         offline_reasons = []
         for res in scan_results:
             if res.status == "ok":
@@ -417,15 +599,25 @@ def list_models():
         for st in model_dirs.unavailable_dirs(diff_dirs, role="diffusion_model"):
             offline_reasons.append(f"{st.raw} [{st.code}]")
 
+        te_dirs = []
+        vae_dirs = []
         if shared.opts.dit_checkpoints:
-            for h in catalog_scan.has_unhealthy_origins("model_index", diff_dirs):
+            te_dirs = model_dirs.text_encoders_dirs()
+            vae_dirs = model_dirs.vae_dirs()
+            for st in model_dirs.unavailable_dirs(te_dirs, role="text_encoder"):
+                offline_reasons.append(f"{st.raw} [{st.code}]")
+            for st in model_dirs.unavailable_dirs(vae_dirs, role="vae"):
+                offline_reasons.append(f"{st.raw} [{st.code}]")
+            for h in catalog_scan.has_unhealthy_origins("model_index", [*diff_dirs, *te_dirs, *vae_dirs]):
                 code_desc = h.code if h.code and h.code != "ok" else h.status
                 offline_reasons.append(f"{h.origin} [{code_desc}]")
-            default_diff_dirs = [
+            default_role_dirs = [
                 os.path.join(paths.models_path, "diffusion_models"),
                 os.path.join(paths.models_path, "unet"),
+                os.path.join(paths.models_path, "text_encoders"),
+                os.path.join(paths.models_path, "VAE"),
             ]
-            for h in catalog_scan.has_unhealthy_origins("model_index", default_diff_dirs):
+            for h in catalog_scan.has_unhealthy_origins("model_index", default_role_dirs):
                 if h.status == "unavailable" and h.code == "missing":
                     continue
                 code_desc = h.code if h.code and h.code != "ok" else h.status
@@ -437,9 +629,21 @@ def list_models():
             msg = f"[sd_models] Skipping automatic default checkpoint download because configured model directories are currently unavailable or failed scanning: {offline_desc}"
             log.warning(msg)
             print(msg, file=sys.stderr)
-            model_url = None
         elif dit_entries:
-            model_url = None
+            pass
+        elif shared.opts.dit_checkpoints:
+            downloaded_anima = _download_default_anima_models(entries, diff_dirs, te_dirs, vae_dirs)
+            if downloaded_anima:
+                model_dirs.invalidate_probe_cache(clear_scan_state=False)
+                entries = model_index.index()
+                dit_entries = model_index.diffusion_models(entries)
+                if "text_encoder" in downloaded_anima:
+                    te_was_loaded = "modules.sd_text_encoder" in sys.modules
+                    from modules import sd_text_encoder
+                    if te_was_loaded:
+                        sd_text_encoder.list_text_encoders()
+                if "vae" in downloaded_anima:
+                    sd_vae.refresh_vae_list()
         else:
             available_ckpt_dirs = [
                 extra_origin_raw[res.origin]
@@ -448,10 +652,10 @@ def list_models():
             ]
             downloaded_models = modelloader.load_models(
                 model_path=model_path,
-                model_url=model_url,
+                model_url=DEFAULT_CLASSIC_CHECKPOINT_URL,
                 command_path=available_ckpt_dirs,
                 ext_filter=[".ckpt", ".safetensors"],
-                download_name="NoobAI-XL-v1.1.safetensors",
+                download_name=DEFAULT_CLASSIC_CHECKPOINT_NAME,
                 ext_blacklist=[".vae.ckpt", ".vae.safetensors"],
             )
 
@@ -575,9 +779,10 @@ def list_models():
                 dit_origin_order,
                 _dit_ckpt_worker,
                 warn_unavailable=False,
-                prune_others=True,
+                prune_others=_retry_for is None,
                 task_key_extra="dit_ckpt_info",
             )
+            stalled.update(r.origin for r in dit_results if r.code == "timeout")
             for res in dit_results:
                 if res.status not in ("ok", "partial_error"):
                     continue
@@ -585,21 +790,30 @@ def list_models():
                     _register_ckpt_info(ckpt_info, real_path, family=fam)
         else:
             catalog_scan.prune_removed_origins("checkpoint_dit", [])
-    else:
+    elif _retry_for is None:
         catalog_scan.prune_removed_origins("checkpoint_dit", [])
 
     def _publish_checkpoints():
-        global checkpoints_list, checkpoint_aliases, checkpoint_alisases
-        with _CATALOG_LOCK:
+        global checkpoints_list, checkpoint_aliases, checkpoint_alisases, _checkpoint_grace_until
+        with _CHECKPOINT_READY:
             checkpoints_list = new_checkpoints_list
             checkpoint_aliases = new_checkpoint_aliases
             checkpoint_alisases = new_checkpoint_aliases
-        if cmd_ckpt_title is not None:
+            if new_checkpoints_list or not stalled:
+                _checkpoint_grace_until = 0.0
+            elif _retry_for is None:
+                _checkpoint_grace_until = time.monotonic() + _EMPTY_CATALOG_GRACE
+            _CHECKPOINT_READY.notify_all()
+        # A background scan must never reapply --ckpt over a user's new selection.
+        if cmd_ckpt_title is not None and _retry_for is None:
             shared.opts.data['sd_model_checkpoint'] = cmd_ckpt_title
 
     published = catalog_scan.publish_catalog_if_latest("checkpoint", build_seq, _publish_checkpoints)
     if not published:
         return
+
+    if _retry_for is None:
+        catalog_scan.retry_after_stalls("checkpoint", build_seq, stalled, lambda: list_models(_retry_for=build_seq))
 
     selected_ckpt = getattr(shared.opts, 'sd_model_checkpoint', None)
     if selected_ckpt and selected_ckpt not in new_checkpoint_aliases and get_closet_checkpoint_match(selected_ckpt) is None:
@@ -658,9 +872,15 @@ def model_hash(filename, *, raise_on_error=False):
 
 def select_checkpoint():
     """Raises `FileNotFoundError` if no checkpoints are found."""
+    # Give an empty startup catalog one bounded chance to recover. The grace
+    # period is shared by all callers and never restarted by Generate.
+    with _CHECKPOINT_READY:
+        if not checkpoints_list and _checkpoint_grace_until:
+            _CHECKPOINT_READY.wait_for(lambda: checkpoints_list or not _checkpoint_grace_until,
+                                       timeout=max(0.0, _checkpoint_grace_until - time.monotonic()))
+        aliases = checkpoint_aliases
+        ckpts = checkpoints_list
     model_checkpoint = shared.opts.sd_model_checkpoint
-    aliases = checkpoint_aliases
-    ckpts = checkpoints_list
 
     checkpoint_info = aliases.get(model_checkpoint, None)
     if checkpoint_info is not None:
@@ -679,6 +899,11 @@ def select_checkpoint():
             break
 
     if available_fallback is None:
+        if catalog_scan.recovery_pending("checkpoint"):
+            raise FileNotFoundError(
+                "No checkpoints are available yet. A model directory is still responding slowly. "
+                "The catalog will retry automatically when the scan returns. Try Generate again or use Refresh."
+            )
         error_message = "No checkpoints found. When searching for checkpoints, looked at:"
         if shared.cmd_opts.ckpt is not None:
             ckpt_disp = shared.cmd_opts.ckpt if model_dirs.is_foreign_or_uri_path(shared.cmd_opts.ckpt) else os.path.abspath(shared.cmd_opts.ckpt)
@@ -739,22 +964,23 @@ def get_state_dict_from_checkpoint(pl_sd):
     return pl_sd
 
 
-def read_metadata_from_safetensors(filename):
+def read_metadata_from_safetensors(filename, *, include_tensor_headers=False):
     import json
 
-    with open(filename, mode="rb") as file:
-        metadata_len = file.read(8)
-        metadata_len = int.from_bytes(metadata_len, "little")
-        json_start = file.read(2)
-
-        assert metadata_len > 2 and json_start in (b'{"', b"{'"), f"{filename} is not a safetensors file"
-
-        res = {}
+    res = {}
+    header = {}
+    with open(filename, mode="rb", buffering=0) as file:
+        prefix = file.read(9)
+        metadata_len = int.from_bytes(prefix[:8], "little")
+        if not 2 <= metadata_len <= 100_000_000 or prefix[8:] != b'{':
+            raise ValueError(f"{filename} is not a safetensors file")
 
         try:
-            json_data = json_start + file.read(metadata_len-2)
-            json_obj = json.loads(json_data)
-            for k, v in json_obj.get("__metadata__", {}).items():
+            json_data = prefix[8:] + file.read(metadata_len - 1)
+            if len(json_data) != metadata_len:
+                raise ValueError("Incomplete safetensors header")
+            header = json.loads(json_data)
+            for k, v in header.get("__metadata__", {}).items():
                 res[k] = v
                 if isinstance(v, str) and v[0:1] == '{':
                     try:
@@ -764,9 +990,10 @@ def read_metadata_from_safetensors(filename):
         except OSError:
             raise
         except Exception:
-             errors.report(f"Error reading metadata from file: {filename}", exc_info=True)
+            errors.report(f"Error reading metadata from file: {filename}", exc_info=True)
+            header = {}
 
-        return res
+    return (res, header) if include_tensor_headers else res
 
 
 def read_state_dict(checkpoint_file, print_global_state=False, map_location=None):
@@ -781,9 +1008,9 @@ def read_state_dict(checkpoint_file, print_global_state=False, map_location=None
             if not (shared.opts.disable_mmap_load_safetensors or getattr(shared.cmd_opts, 'disable_mmap', False)):
                 pl_sd = safetensors.torch.load_file(checkpoint_file, device=device)
             else:
-                with open(checkpoint_file, 'rb') as fh:
-                    pl_sd = safetensors.torch.load(fh.read())
-                pl_sd = {k: v.to(device) for k, v in pl_sd.items()}
+                dev_obj = torch.device(device) if isinstance(device, str) else device
+                with safetensors.safe_open(checkpoint_file, framework="pt", device=str(dev_obj)) as fh:
+                    pl_sd = {k: fh.get_tensor(k).to(device=dev_obj, copy=True) for k in fh.keys()}
         else:
             from modules import safe
 
@@ -963,10 +1190,12 @@ def complete_model_teardown(model):
         except:
             pass
     
-    # Run GC multiple times
-    for _ in range(3):
-        gc.collect()
-        
+    forge_memory.invalidate_param_mode_cache()
+    from modules_forge import native_pipeline, sampling_host
+    native_pipeline.clear_cond_cache()
+    sampling_host.clear_row_conds_cache()
+    gc.collect()
+
     print(f"Model teardown completed")
 
 # Global tracking to find leaks
@@ -992,13 +1221,11 @@ def force_memory_deallocation():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-    
-    # 4. Run several garbage collection passes
-    for i in range(3):
-        count = gc.collect()
-        if count == 0:
-            break
-        print(f"GC pass {i+1}: collected {count} objects")
+
+    # 4. Run a single garbage collection pass
+    count = gc.collect()
+    if count:
+        print(f"GC pass: collected {count} objects")
     
     # 5. Report memory change
     post_mem = process.memory_info().rss
@@ -1242,12 +1469,22 @@ def send_model_to_trash(m):
     pass
 
 
+def _sdnq_attn_load_settings():
+    if attention_kernel.option() != 'sdnq':
+        return {}
+    return {
+        'sdnq_attn_dtype': getattr(shared.opts, 'sdnq_attn_dtype', 'int8'),
+        'sdnq_attn_smooth_k': getattr(shared.opts, 'sdnq_attn_smooth_k', True),
+        'sdnq_attn_hadamard': getattr(shared.opts, 'sdnq_attn_hadamard', False),
+    }
+
+
 def load_settings_changed(model):
     """Why a loaded model no longer matches the settings a fresh load of it would read, None if it still does"""
     recorded = getattr(model, 'load_settings', None)
     if recorded is None:
         return None
-    from modules_forge import multigpu
+    from modules_forge import multigpu, sdnq_quant
     primary = str(multigpu.active_primary_device())
     if recorded.get('primary_device') and recorded['primary_device'] != primary:
         return f"it was loaded on primary GPU {recorded['primary_device']}, primary GPU is now {primary}"
@@ -1284,6 +1521,18 @@ def load_settings_changed(model):
     vae_dtype = forge_loader.vae_dtype_option()
     if recorded.get('sd_vae_dtype', 'Automatic') != vae_dtype:
         return f"it was loaded with sd_vae_dtype {recorded.get('sd_vae_dtype', 'Automatic')}, the setting is now {vae_dtype}"
+    sdnq_changed = sdnq_quant.load_settings_changed(recorded)
+    if sdnq_changed:
+        return sdnq_changed
+    if kernel == 'sdnq':
+        for attn_key, default_val in (
+            ('sdnq_attn_dtype', 'int8'),
+            ('sdnq_attn_smooth_k', True),
+            ('sdnq_attn_hadamard', False),
+        ):
+            cur_val = getattr(shared.opts, attn_key, default_val)
+            if attn_key in recorded and recorded[attn_key] != cur_val:
+                return f"it was loaded with {attn_key} {recorded[attn_key]}, the setting is now {cur_val}"
     return None
 
 
@@ -1292,12 +1541,10 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, forced_relo
     global model_data
 
     checkpoint_info = checkpoint_info or select_checkpoint()
-    model_dirs.ensure_file_volume_available(checkpoint_info.filename, label="checkpoint", fresh=True)
-    role_loader.reject(checkpoint_info.filename)
     timer = Timer()
 
     same_checkpoint_reload = False
-    # Check if the model is already loaded (skip this check if forced_reload is True)
+    # Check if the model is already loaded BEFORE hitting disk / safetensors header rejection
     if not forced_reload:
         for i, loaded_model in enumerate(model_data.loaded_sd_models):
             if loaded_model.filename == checkpoint_info.filename:
@@ -1345,6 +1592,9 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, forced_relo
                 complete_model_teardown(loaded_model)
                 break
 
+    model_dirs.ensure_file_volume_available(checkpoint_info.filename, label="checkpoint", fresh=True)
+    role_loader.reject(checkpoint_info.filename)
+
     loaded_model = None
     # Enforce model limit
     while len(model_data.loaded_sd_models) >= shared.opts.sd_checkpoints_limit:
@@ -1381,7 +1631,7 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, forced_relo
         sd_model.filename = checkpoint_info.filename
         if not hasattr(sd_model, 'load_settings'):
             # the A1111 path applies the text encoder setting after the load, in this function
-            from modules_forge import multigpu
+            from modules_forge import multigpu, sdnq_quant
             sd_model.load_settings = {
                 'sd_unet_dtype': sd_model.weights_info['selected'],
                 'sd_text_encoder': getattr(shared.opts, 'sd_text_encoder', 'Automatic'),
@@ -1390,6 +1640,8 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, forced_relo
                 'attention_kernel': attention_kernel.option(),
                 **multigpu.load_settings(),
                 **torch_compile.load_settings(sd_model),
+                **sdnq_quant.load_settings(),
+                **_sdnq_attn_load_settings(),
             }
     finally:
         # Always clear state dict, even on failure
@@ -1444,9 +1696,9 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, forced_relo
         timer.record("calculate empty prompt")
 
         print(f"Model {checkpoint_info.title} loaded in {timer.summary()}.")
-        
-        # One final cleanup to release any temporary objects
-        force_memory_deallocation()
+        forge_memory.invalidate_param_mode_cache()
+        from modules_forge import native_pipeline
+        native_pipeline.clear_cond_cache()
     else:
         print("Error: Model failed to load")
 
@@ -1531,7 +1783,7 @@ LOAD_MODE_DEFERRED = "Load on Generation"
 
 
 def is_deferred_load_mode():
-    return getattr(shared.opts, 'sd_checkpoint_load_mode', LOAD_MODE_INSTANT) == LOAD_MODE_DEFERRED
+    return getattr(shared.opts, 'sd_checkpoint_load_mode', LOAD_MODE_DEFERRED) == LOAD_MODE_DEFERRED
 
 
 def selected_checkpoint_is_loaded():
@@ -1693,13 +1945,22 @@ def apply_token_merging(sd_model, token_merging_ratio):
     if token_merging_ratio <= 0:
         return
 
+    family = getattr(sd_model, "family", None)
+    if getattr(family, "caps", {}).get("unet_blocks") is False:
+        return
+
+    stride = int(shared.opts.token_merging_stride)
+    if stride <= 1:
+        return
+
     print(f'token_merging_ratio = {token_merging_ratio}')
 
-    from modules_forge.comfy_recipes import tomesd
+    from modules_forge import token_merging
 
-    sd_model.forge_objects.unet = tomesd.tome_patch_model(
+    sd_model.forge_objects.unet = token_merging.patch_model(
         unet=sd_model.forge_objects.unet,
-        ratio=token_merging_ratio
+        ratio=token_merging_ratio,
+        stride=stride,
+        max_downsample=int(shared.opts.token_merging_downsample),
+        no_rand=shared.opts.token_merging_no_rand,
     )
-
-    return

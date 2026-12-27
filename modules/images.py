@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import errno
 import functools
 import pytz
 import io
@@ -12,14 +13,19 @@ import re
 import numpy as np
 import piexif
 import piexif.helper
-from PIL import Image, ImageFont, ImageDraw, ImageColor, PngImagePlugin, ImageOps
+from PIL import Image, ImageFont, ImageDraw, ImageColor, PngImagePlugin, ImageOps, features
 from PIL import __version__ as pillow_version
 from pkg_resources import parse_version
-# pillow_avif needs to be imported somewhere in code for it to work
-import pillow_avif # noqa: F401
+# Pillow >= 11.3 ships native AVIF support; only import pillow_avif when absent.
+if not ("avif" in getattr(features, "modules", {}) and features.check("avif")):
+    try:
+        import pillow_avif  # noqa: F401
+    except ImportError:
+        pass
 import string
 import json
 import hashlib
+from uuid import uuid4
 
 from modules import sd_samplers, shared, script_callbacks, errors, stealth_infotext, model_dirs
 from modules.paths_internal import roboto_ttf_file
@@ -282,7 +288,7 @@ def resize_image(resize_mode, im, width, height, upscaler_name=None, force_RGBA=
     upscaler_name = upscaler_name or opts.upscaler_for_img2img
 
     def resize(im, w, h):
-        if upscaler_name is None or upscaler_name == "None" or im.mode == 'L' or force_RGBA:
+        if upscaler_name is None or upscaler_name == "None" or im.mode in ('L', 'F') or force_RGBA:
             return im.resize((w, h), resample=LANCZOS)
 
         scale = max(w / im.width, h / im.height)
@@ -313,7 +319,7 @@ def resize_image(resize_mode, im, width, height, upscaler_name=None, force_RGBA=
         src_h = height if ratio <= src_ratio else im.height * width // im.width
 
         resized = resize(im, src_w, src_h)
-        res = Image.new("RGB" if not force_RGBA else "RGBA", (width, height))
+        res = Image.new("F" if im.mode == "F" else ("RGBA" if force_RGBA else "RGB"), (width, height))
         res.paste(resized, box=(width // 2 - src_w // 2, height // 2 - src_h // 2))
 
     else:
@@ -324,7 +330,7 @@ def resize_image(resize_mode, im, width, height, upscaler_name=None, force_RGBA=
         src_h = height if ratio >= src_ratio else im.height * width // im.width
 
         resized = resize(im, src_w, src_h)
-        res = Image.new("RGB" if not force_RGBA else "RGBA", (width, height))
+        res = Image.new("F" if im.mode == "F" else ("RGBA" if force_RGBA else "RGB"), (width, height))
         res.paste(resized, box=(width // 2 - src_w // 2, height // 2 - src_h // 2))
 
         if ratio < src_ratio:
@@ -407,8 +413,8 @@ class FilenameGenerator:
         'sampler': lambda self: self.p and sanitize_filename_part(self.p.sampler_name, replace_spaces=False),
         'sampler_scheduler': lambda self: self.p and get_sampler_scheduler(self.p, True),
         'scheduler': lambda self: self.p and get_sampler_scheduler(self.p, False),
-        'model_hash': lambda self: getattr(self.p, "sd_model_hash", shared.sd_model.sd_model_hash),
-        'model_name': lambda self: sanitize_filename_part(shared.sd_model.sd_checkpoint_info.name_for_extra, replace_spaces=False),
+        'model_hash': lambda self: self.model_identifier("sd_model_hash"),
+        'model_name': lambda self: self.model_identifier("sd_model_name"),
         'date': lambda self: datetime.datetime.now().strftime('%Y-%m-%d'),
         'datetime': lambda self, *args: self.datetime(*args),  # accepts formats: [datetime], [datetime<Format>], [datetime<Format><Time Zone>]
         'job_timestamp': lambda self: getattr(self.p, "job_timestamp", shared.state.job_timestamp),
@@ -439,6 +445,19 @@ class FilenameGenerator:
         self.image = image
         self.zip = zip
         self.basename = basename
+
+    def model_identifier(self, field):
+        # The gallery may outlive the model or show a result from an earlier
+        # checkpoint. Avoid loading a model just to format a filename.
+        value = getattr(self.p, field, None)
+        if not value and not getattr(self.p, "sd_model_name", None):
+            from modules import sd_models
+            model = sd_models.model_data.sd_model
+            if field == "sd_model_name":
+                value = getattr(getattr(model, "sd_checkpoint_info", None), "name_for_extra", None)
+            else:
+                value = getattr(model, field, None)
+        return sanitize_filename_part(str(value or "unknown"), replace_spaces=False) or "unknown"
 
     def get_vae_filename(self):
         """Get the name of the VAE file."""
@@ -555,26 +574,90 @@ class FilenameGenerator:
         return res
 
 
+import threading
+
+_SEQ_NUM_LOCK = threading.Lock()
+_SEQ_NUM_CACHE: dict[tuple[str, str], tuple[int, int, int]] = {}
+
+
+def clear_sequence_number_cache():
+    with _SEQ_NUM_LOCK:
+        _SEQ_NUM_CACHE.clear()
+
+
+def _parse_seq_prefix(filename: str, prefix: str) -> int | None:
+    if not filename.startswith(prefix):
+        return None
+    parts = os.path.splitext(filename[len(prefix):])[0].split('-')
+    try:
+        return int(parts[0])
+    except ValueError:
+        return None
+
+
+def _record_saved_sequence_number(path: str, basename: str, saved_filename: str) -> None:
+    norm = os.path.abspath(path)
+    prefix = f"{basename}-" if basename != '' else ''
+    seq = _parse_seq_prefix(saved_filename, prefix)
+    key = (norm, basename)
+    with _SEQ_NUM_LOCK:
+        if seq is None:
+            _SEQ_NUM_CACHE.pop(key, None)
+            return
+        try:
+            st = os.stat(norm)
+        except OSError:
+            _SEQ_NUM_CACHE.pop(key, None)
+            return
+        prev = _SEQ_NUM_CACHE.get(key)
+        prev_max = prev[2] if prev is not None else -1
+        _SEQ_NUM_CACHE[key] = (st.st_mtime_ns, st.st_ctime_ns, max(prev_max, seq))
+
+
 def get_next_sequence_number(path, basename):
     """
     Determines and returns the next sequence number to use when saving an image in the specified directory.
 
     The sequence starts at 0.
     """
-    result = -1
-    if basename != '':
-        basename = f"{basename}-"
+    norm = os.path.abspath(path)
+    key = (norm, basename)
+    try:
+        st = os.stat(norm)
+        mtime_ns, ctime_ns = st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        mtime_ns = ctime_ns = -1
 
-    prefix_length = len(basename)
+    if mtime_ns != -1:
+        with _SEQ_NUM_LOCK:
+            cached = _SEQ_NUM_CACHE.get(key)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == ctime_ns:
+                return cached[2] + 1
+
+    result = -1
+    prefix = f"{basename}-" if basename != '' else ''
+
     for p in os.listdir(path):
-        if p.startswith(basename):
-            parts = os.path.splitext(p[prefix_length:])[0].split('-')  # splits the filename (removing the basename first if one is defined, so the sequence number is always the first element)
-            try:
-                result = max(int(parts[0]), result)
-            except ValueError:
-                pass
+        seq = _parse_seq_prefix(p, prefix)
+        if seq is not None and seq > result:
+            result = seq
+
+    if mtime_ns != -1:
+        with _SEQ_NUM_LOCK:
+            _SEQ_NUM_CACHE[key] = (mtime_ns, ctime_ns, result)
 
     return result + 1
+
+
+def _apply_alpha_threshold(image, extension):
+    threshold = opts.alpha_threshold
+    if threshold <= 0 or image.mode != "RGBA" or extension.lower() in (".jpg", ".jpeg", ".jpe", ".jfif"):
+        return image
+
+    mask = image.getchannel("A").point(lambda alpha: 255 if alpha < threshold else 0)
+    filtered = image.copy()
+    filtered.paste((0, 0, 0, 0), mask=mask)
+    return filtered
 
 
 def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_pnginfo=None, pnginfo_section_name='parameters'):
@@ -587,6 +670,11 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
     if extension is None:
         extension = os.path.splitext(filename)[1]
 
+    filtered = _apply_alpha_threshold(image, extension)
+    _save_image_with_geninfo(filtered, geninfo, filename, extension, existing_pnginfo, pnginfo_section_name)
+
+
+def _save_image_with_geninfo(image, geninfo, filename, extension, existing_pnginfo, pnginfo_section_name, *, stealth_mode=None):
     image_format = Image.registered_extensions()[extension]
 
     if extension.lower() == '.png':
@@ -607,27 +695,19 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         img_to_save = image
         save_options = {"quality": opts.jpeg_quality}
 
-        if img_to_save.mode == 'RGBA':
-            convertToRGB = True
-            if extension.lower() == ".webp":
-                stealth_pnginfo_opt = shared.opts.data.get('stealth_pnginfo_opt', 'Alpha')
-                if stealth_pnginfo_opt == 'Alpha':
-                    convertToRGB = False # Keep RGBA for stealth info in alpha
-                    if opts.webp_lossless:
-                        save_options["lossless"] = True
-                    else:
-                        # For lossy WebP, try to make alpha lossless for LSB steganography
-                        save_options["lossless"] = False
-                        save_options["alpha_quality"] = 100 # Crucial for attempting LSB on lossy WebP alpha
-
-            if convertToRGB:
-                img_to_save = img_to_save.convert("RGB")
+        if img_to_save.mode == 'RGBA' and extension.lower() != ".webp":
+            img_to_save = img_to_save.convert("RGB")
         elif img_to_save.mode == 'I;16':
             img_to_save = img_to_save.point(lambda p: p * 0.0038910505836576).convert("RGB" if extension.lower() == ".webp" else "L")
 
-        # Ensure lossless is explicitly set for webp if not already by stealth logic
-        if extension.lower() == ".webp" and "lossless" not in save_options:
-            save_options["lossless"] = opts.webp_lossless
+        if extension.lower() == ".webp":
+            # Real alpha belongs to the image, independent of the Stealth setting.
+            # An RGB payload also needs the low bits of fully transparent pixels.
+            save_options["lossless"] = opts.webp_lossless or stealth_mode == "RGB"
+            if stealth_mode == "RGB":
+                save_options["exact"] = True
+            elif img_to_save.mode == "RGBA" and not opts.webp_lossless:
+                save_options["alpha_quality"] = 100
 
         img_to_save.save(filename, format=image_format, **save_options)
 
@@ -690,6 +770,10 @@ def save_image(image, path, basename, seed=None, prompt=None, extension='png', i
             If a text file is saved for this image, this will be its full path. Otherwise None.
     """
     namegen = FilenameGenerator(p, seed, prompt, image, basename=basename)
+    # Batch can write into its input folder, even when the user keeps the
+    # normal filename pattern. Never replace an input or a previous result.
+    batch_input_stem = getattr(p, "_img2img_batch_input_stem", None)
+    replace_existing = not hasattr(p, "_img2img_batch_input_stem") and opts.save_images_replace_action == "Replace"
 
     # WebP and JPG formats have maximum dimension limits of 16383 and 65535 respectively. switch to PNG which has a much higher limit
     if (image.height > 65535 or image.width > 65535) and extension.lower() in ("jpg", "jpeg") or (image.height > 16383 or image.width > 16383) and extension.lower() == "webp":
@@ -708,12 +792,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension='png', i
     if forced_filename is None:
         if short_filename or seed is None:
             file_decoration = ""
+        elif batch_input_stem is not None:
+            file_decoration = batch_input_stem + namegen.apply("-[generation_number]")
         elif opts.save_to_dirs:
             file_decoration = opts.samples_filename_pattern or "[seed]"
         else:
             file_decoration = opts.samples_filename_pattern or "[seed]-[prompt_spaces]"
 
-        file_decoration = namegen.apply(file_decoration) + suffix
+        if batch_input_stem is None:
+            file_decoration = namegen.apply(file_decoration)
+        file_decoration += suffix
 
         add_number = opts.save_images_add_number or file_decoration == ''
 
@@ -737,41 +825,81 @@ def save_image(image, path, basename, seed=None, prompt=None, extension='png', i
     if info is not None:
         pnginfo[pnginfo_section_name] = info
 
+    original_image = image
+    image = _apply_alpha_threshold(image, os.path.splitext(fullfn)[1])
+    alpha_filtered = image is not original_image
     params = script_callbacks.ImageSaveParams(image, p, fullfn, pnginfo)
-    if opts.enable_pnginfo:
-        stealth_infotext.add_stealth_pnginfo(params)
+    stealth_mode = stealth_infotext.add_stealth_pnginfo(params) if opts.enable_pnginfo else None
 
+    prepared_image = params.image
     script_callbacks.before_image_saved_callback(params)
 
     image = params.image
-    fullfn = params.filename
+    if image is not prepared_image:
+        stealth_mode = None
     info = params.pnginfo.get(pnginfo_section_name, None)
+    save_txt = opts.save_txt and info is not None
 
-    def _atomically_save_image(image_to_save, filename_without_extension, extension):
-        """
-        save image with .tmp extension to avoid race condition when another process detects new image in the directory
-        """
-        temp_file_path = f"{filename_without_extension}.tmp"
+    def _atomically_save_image(image_to_save, filename_without_extension, extension, with_text=False):
+        directory, stem = os.path.split(filename_without_extension)
+        max_name_len = model_dirs.safe_statvfs_namemax(directory or path)
+        temp_file_path = os.path.join(directory, f".{uuid4().hex}.tmp")
 
-        save_image_with_geninfo(image_to_save, info, temp_file_path, extension, existing_pnginfo=params.pnginfo, pnginfo_section_name=pnginfo_section_name)
-
-        filename = filename_without_extension + extension
-        if shared.opts.save_images_replace_action != "Replace":
+        try:
+            _save_image_with_geninfo(
+                image_to_save, info, temp_file_path, extension, params.pnginfo, pnginfo_section_name,
+                stealth_mode=stealth_mode,
+            )
             n = 0
-            while os.path.exists(filename):
-                n += 1
-                filename = f"{filename_without_extension}-{n}{extension}"
-        os.replace(temp_file_path, filename)
+            while True:
+                number_suffix = f"-{n}" if n else ""
+                stem_limit = max_name_len - len(os.fsencode(number_suffix + extension))
+                if stem_limit < 1:
+                    raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), filename_without_extension)
+                candidate = stem[:stem_limit]
+                while len(os.fsencode(candidate)) > stem_limit:
+                    candidate = candidate[:-1]
+                filename = os.path.join(directory, f"{candidate}{number_suffix}{extension}")
+
+                if replace_existing:
+                    os.replace(temp_file_path, filename)
+                    return filename
+
+                if with_text and os.path.lexists(os.path.splitext(filename)[0] + ".txt"):
+                    n += 1
+                    continue
+
+                try:
+                    # Publish the complete image without allowing concurrent writers to replace it.
+                    try:
+                        os.link(temp_file_path, filename)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM, errno.EINVAL, errno.EACCES):
+                            raise
+                        # Some output filesystems do not support hard links.
+                        fd = os.open(filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                        os.close(fd)
+                        try:
+                            os.replace(temp_file_path, filename)
+                        except OSError:
+                            os.unlink(filename)
+                            raise
+                    return filename
+                except FileExistsError:
+                    n += 1
+        finally:
+            if os.path.lexists(temp_file_path):
+                os.unlink(temp_file_path)
 
     fullfn_without_extension, extension = os.path.splitext(params.filename)
-    if hasattr(os, 'statvfs'):
-        max_name_len = model_dirs.safe_statvfs_namemax(path, default=255)
-        fullfn_without_extension = fullfn_without_extension[:max_name_len - max(4, len(extension))]
-        params.filename = fullfn_without_extension + extension
-        fullfn = params.filename
-    _atomically_save_image(image, fullfn_without_extension, extension)
+    fullfn = _atomically_save_image(image, fullfn_without_extension, extension, with_text=save_txt)
+    _record_saved_sequence_number(os.path.dirname(fullfn) or path, basename, os.path.basename(fullfn))
+    params.filename = fullfn
+    fullfn_without_extension = os.path.splitext(fullfn)[0]
 
     image.already_saved_as = fullfn
+    if alpha_filtered:
+        original_image.already_saved_as = fullfn
 
     oversize = image.width > opts.target_side_length or image.height > opts.target_side_length
     if opts.export_for_4chan and (oversize or os.stat(fullfn).st_size > opts.img_downscale_threshold * 1024 * 1024):
@@ -793,7 +921,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension='png', i
         except Exception as e:
             errors.display(e, "saving image as downscaled JPG")
 
-    if opts.save_txt and info is not None:
+    if save_txt:
         txt_fullfn = f"{fullfn_without_extension}.txt"
         with open(txt_fullfn, "w", encoding="utf8") as file:
             file.write(f"{info}\n")

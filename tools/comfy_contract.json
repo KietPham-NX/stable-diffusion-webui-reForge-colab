@@ -51,7 +51,7 @@
   "comfy.clip_model.CLIPTextModel_.forward": "4565354fd260f5f046096611412210219726cf2e81a758a5e7f2feb95da1ebb9",
   "comfy.k_diffusion.sampling.default_noise_sampler": "ff99eda51ce1ef93d2c5508045840100f7cd18726278a7dca5d812aaca8871f2",
   "comfy.ldm.modules.attention.optimized_attention_for_device": "16e58e81fead33767c8f8b77002681e3e45a9642e5a2cee05cc428ff2b76d614",
-  "comfy.ldm.modules.attention.wrap_attn": "e7c950cfddea698c5b5c282562a8b85ad6ade86217faa500964a2bd906e35273",
+  "comfy.ldm.modules.attention.wrap_attn": "65369c02e4ab699b2fbfa05cd04a8059a9bb6ea872244f4dc485af5580049248",
   "comfy.model_detection.model_config_from_unet_config": "2e3e3091359bb92bde9f3b76c3bfbce0cfe762ec44ef758b28392e8eae3a94c1",
   "comfy.model_management.LoadedModel.is_dead": "3f1fd506778d1e02c66de145e26a67e239e9ea4e49a810ae2ffb4ce5446649a1",
   "comfy.model_management.cleanup_models_gc": "847e5f48fea3a65f2c126c701d8847e3fa5cf8012b1a635e8a93a5ac4ba1a086",
@@ -65,7 +65,7 @@
   "comfy.model_sampling.ModelSamplingDiscrete._register_schedule": "83316d0d9dfaa9b792a299e6a8ccf3b831ffaef554ea91294818894b2034d9f3",
   "comfy.model_sampling.ModelSamplingDiscrete.set_sigmas": "e1ce33db1bfe281dc1c261e52cadcae4a1a7529a61b66384e44588fa9b0d782f",
   "comfy.model_sampling.rescale_zero_terminal_snr_sigmas": "393bd50f850a2a4bb3eddd15a284a105f114897799ad13110971ba834b951cbf",
-  "comfy.ops.pick_operations": "16dd5f5805e166d11a8539d78c62fbe34e5d2fcb4a40ae3c48c99ef3941486e2",
+  "comfy.ops.pick_operations": "270a524e3ff03d7d282a5fc1aeab656c4a434f77d4df2eb2412fc50d2848e127",
   "comfy.sample.fix_empty_latent_channels": "96e102cce6c44f8a6681bf6a8b1a896a2f91819726bf341748e712384c6d3fa1",
   "comfy.sample.prepare_noise": "fb8028f7775e64319b0be42e752d22a6534576c259d0bc0d1574fe2fdf6b5b4e",
   "comfy.sample.sample_custom": "c6658311d10234bb7b349af713451df63bac1593dceadb3e469ae87bc923e333",
@@ -95,8 +95,8 @@
   "comfy.utils.set_attr": "792fc1b93b42de0c6b0e204aa1078a620d06f0f5198a8438b335f92e5617ee18"
  },
  "comfy": {
-  "commit": "3345662d7ab15b79fad722a618152b8d3d4dc7a7",
-  "describe": "v0.49.0-34-g3345662d"
+  "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+  "describe": "v0.49.0-49-gdd235f0d"
  },
  "flags": [
   "--async-offload",
@@ -157,6 +157,8 @@
   "comfy.ldm.modules.attention.register_attention_function",
   "comfy.ldm.modules.attention.flash_attn_wrapper",
   "comfy.model_management.cleanup_models_gc",
+  "comfy.sd.VAE.decode",
+  "comfy.sd.VAE.decode_tiled_",
   "comfy.text_encoders.tokenizer.FastTokenizer"
  ],
  "python": "3.12",
@@ -353,6 +355,13 @@
    "source": "comfy_extras/nodes_easycache.py",
    "symbol": "EasyCacheHolder"
   },
+  "easycache.ForecastCacheHolder": {
+   "body_hash": "4f6bb973522370ef17935405df8e8266869c0452872f1f21f55878274062bad8",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "ForecastCacheHolder"
+  },
   "easycache.LazyCacheHolder": {
    "body_hash": "77a58ce352f2a79afb058d7b01e58898ed6758cc9ba5b0ea56743f8f58916dee",
    "commit": "026ed501e0acf92f3066cfe5075ca3b85629e31e",
@@ -401,6 +410,48 @@
    "local_delta": null,
    "source": "comfy_extras/nodes_easycache.py",
    "symbol": "easycache_sample_wrapper"
+  },
+  "easycache.forecast_cache": {
+   "body_hash": "84f34c343ba66c8f964c92fc0526bdd2b9ec80187334015a6134716c95c24a74",
+   "calls": [
+    "easycache.forecast_cache_node"
+   ],
+   "kind": "local"
+  },
+  "easycache.forecast_cache_node": {
+   "body_hash": "2354a3777e7c4f8bee802ee5a815a386c440a70764330390aa2dad068fbaa6f5",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "ForecastCacheNode.execute"
+  },
+  "easycache.forecast_forward_wrapper": {
+   "body_hash": "5520f1f21468c01ab5f3be5eee3fd3dcbf8f886fe2f36b9e09ed43f996012e46",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "forecast_forward_wrapper"
+  },
+  "easycache.forecast_predict_noise_wrapper": {
+   "body_hash": "962a2a258f33a0d9d3c770ee9a95073beb69451f2e4f284a72ff75cee80cfb27",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "forecast_predict_noise_wrapper"
+  },
+  "easycache.forecast_sample_wrapper": {
+   "body_hash": "b8485129f143a9d8fa48c6458c50d0f4230be7c6546448a8f1ab0ac86e5411ff",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "forecast_sample_wrapper"
+  },
+  "easycache.forecast_sampler_wrapper": {
+   "body_hash": "c98afbbcf6921d64c6d6c6eb97570ae805592adbcee227093e64d2c3a958343f",
+   "commit": "dd235f0d0f3b43079258702d99e97f6ceba9f1d9",
+   "local_delta": null,
+   "source": "comfy_extras/nodes_easycache.py",
+   "symbol": "forecast_sampler_wrapper"
   },
   "easycache.lazycache": {
    "body_hash": "c107d21f6c64cb0010f0dfff581eeda3c51ff2d30871ca28caef7cbb9f488058",
@@ -1059,7 +1110,10 @@
   "model_patch.anima_lllite_apply": {
    "body_hash": "6174164b5f2fc3a8049b4bac02cf7a32884ffc53e2a3cc798a139e1b33b7c99f",
    "commit": "026ed501",
-   "local_delta": null,
+   "local_delta": {
+    "hash": "b44d76f6ac7c23adbfc71c7fdb6cbecaf90a3204ff8aa84e3ac32e818ee034b3",
+    "note": "routes Anima LLLite attention patches through modules_forge.anima_remap.build_lllite_routing for cross-generation 28/40/52-block Anima compatibility"
+   },
    "source": "comfy_extras/nodes_model_patch.py",
    "symbol": "AnimaLLLiteApply.apply_patch"
   },
